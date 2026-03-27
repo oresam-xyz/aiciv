@@ -40,7 +40,7 @@ func (w *World) tickPassiveNPC(a *Agent) {
 	if a.NPCFleeFrom != "" {
 		attacker, ok := w.Agents[a.NPCFleeFrom]
 		if ok && attacker.IsAlive() {
-			w.npcMoveAway(a, attacker.Position, 3.0)
+			w.npcMoveAway(a, attacker.Position, 1.5)
 			return
 		}
 		a.NPCFleeFrom = ""
@@ -56,11 +56,11 @@ func (w *World) tickPassiveNPC(a *Agent) {
 func (w *World) tickAggressiveNPC(a *Agent, isNight bool) {
 	// Night bonuses: wider vision, faster movement, more active hunting
 	aggroRange := 10.0
-	moveSpeed := 2.0
+	moveSpeed := 0.7
 	wanderChance := 0.05
 	if isNight {
 		aggroRange = 20.0
-		moveSpeed = 3.0
+		moveSpeed = 1.1
 		wanderChance = 0.15
 	}
 
@@ -72,13 +72,13 @@ func (w *World) tickAggressiveNPC(a *Agent, isNight bool) {
 	if a.Health < float64(a.maxHP())*fleeThreshold {
 		nearest := w.nearestPlayer(a, 15.0)
 		if nearest != nil {
-			w.npcMoveAway(a, nearest.Position, 3.0)
+			w.npcMoveAway(a, nearest.Position, 1.5)
 			return
 		}
 	}
 
-	// Look for nearby player to attack
-	target := w.nearestPlayer(a, aggroRange)
+	// Look for nearby player to attack (skip players inside a shelter)
+	target := w.nearestUnsheltered(a, aggroRange)
 	if target == nil {
 		// Wander more actively at night
 		if w.rng.Float64() < wanderChance {
@@ -102,7 +102,7 @@ func (w *World) tickAggressiveNPC(a *Agent, isNight bool) {
 // tickTraderNPC: wander slowly
 func (w *World) tickTraderNPC(a *Agent) {
 	if w.rng.Float64() < 0.03 {
-		w.npcWander(a, 3.0)
+		w.npcWander(a, 2.0)
 	}
 }
 
@@ -192,6 +192,26 @@ func (w *World) nearestPlayer(npc *Agent, radius float64) *Agent {
 	for _, other := range w.Agents {
 		if other.ID == npc.ID || !other.IsOnline || other.IsDead() || other.IsNPC() {
 			continue
+		}
+		d := npc.DistanceTo(other.Position)
+		if d <= radius && d < bestDist {
+			bestDist = d
+			nearest = other
+		}
+	}
+	return nearest
+}
+
+// nearestUnsheltered finds the closest online player not protected by a shelter building
+func (w *World) nearestUnsheltered(npc *Agent, radius float64) *Agent {
+	var nearest *Agent
+	bestDist := radius + 1
+	for _, other := range w.Agents {
+		if other.ID == npc.ID || !other.IsOnline || other.IsDead() || other.IsNPC() {
+			continue
+		}
+		if w.hasBuildingNearby(other.Position, "shelter", 4.0) {
+			continue // protected by shelter — ignore
 		}
 		d := npc.DistanceTo(other.Position)
 		if d <= radius && d < bestDist {

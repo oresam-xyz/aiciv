@@ -11,7 +11,7 @@ const (
 	MaxEnergy     = 100.0
 	VisionRadius  = 20.0  // world units
 	InteractRadius = 2.5  // world units
-	MoveSpeedBase = 3.0   // units per tick at 10 TPS
+	MoveSpeedBase = 0.8   // units per tick at 10 TPS (~0.8 tiles/s walking pace)
 
 	HungerDecayPerTick  = 0.008
 	ThirstDecayPerTick  = 0.012
