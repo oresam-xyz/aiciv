@@ -224,17 +224,27 @@ class AgentClient:
             logger.debug("[%s] event: %s", self.name, msg.get("text", ""))
 
     async def _decision_loop(self, conn: ClientConnection) -> None:
-        """Calls decide() whenever a perception or action_complete event arrives."""
-        # Heartbeat timeout: if no event received in this many seconds, run anyway
-        # to prevent the agent from stalling when idle.
+        """Calls decide() whenever a perception or action_complete event arrives.
+
+        With the event-driven perception system the server already rate-limits
+        sends to at most once per 3 ticks (300ms via PerceptionMinGap). There is
+        no reason to add an extra sleep here — doing so would delay reactions to
+        action_complete and make agents appear idle between events.
+
+        decision_interval is kept as a *minimum* gap only when no event arrives
+        (heartbeat path), so it continues to act as a safety throttle.
+        """
         _heartbeat_timeout = 15.0
 
         while self._running:
-            # Wait for a perception or action_complete, with heartbeat fallback
+            # Wait for a perception or action_complete, with heartbeat fallback.
+            # Track whether we were woken by a real event or by timeout so we
+            # know whether to apply the decision_interval rate-limit.
+            woken_by_event = True
             try:
                 await asyncio.wait_for(self._perception_event.wait(), timeout=_heartbeat_timeout)
             except asyncio.TimeoutError:
-                pass  # heartbeat: proceed with last known perception
+                woken_by_event = False  # heartbeat: apply rate-limit below
             self._perception_event.clear()
 
             perception = self._last_perception
@@ -242,7 +252,6 @@ class AgentClient:
                 await asyncio.sleep(0.05)
                 continue
 
-            start = time.monotonic()
             try:
                 response = await self.decide(perception)
             except Exception as e:
@@ -253,11 +262,11 @@ class AgentClient:
             if response is not None:
                 await self._send_response(conn, response)
 
-            # Pace the decision rate, accounting for time already spent
-            elapsed = time.monotonic() - start
-            remaining = self.decision_interval - elapsed
-            if remaining > 0:
-                await asyncio.sleep(remaining)
+            # Only rate-limit on the heartbeat path (no event arrived).
+            # When woken by a real event, return to waiting immediately — the
+            # server's PerceptionMinGap (300ms) already handles pacing.
+            if not woken_by_event:
+                await asyncio.sleep(self.decision_interval)
 
     async def _send_response(self, conn: ClientConnection, response: AgentResponse) -> None:
         try:
