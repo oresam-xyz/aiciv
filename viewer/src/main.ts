@@ -87,6 +87,7 @@ let deltasSinceUpdate = 0;
 let activeTab: 'compact' | 'detailed' = 'compact';
 let agentOverlayOpen = false;
 let overlaySelectedId = '';
+let overlayTab: 'agents' | 'factions' = 'agents';
 
 function handleMessage(msg: SnapshotMsg | DeltaMsg) {
   if (msg.type === 'snapshot') {
@@ -99,6 +100,7 @@ function handleMessage(msg: SnapshotMsg | DeltaMsg) {
     updateSidebar();
     updateAgentTab();
     updateAgentOverlay();
+    updateFactionOverlay();
     updateOverlayDetail();
     if (selectedAgentId) updateAgentDetail();
   } else if (msg.type === 'delta') {
@@ -113,6 +115,7 @@ function handleMessage(msg: SnapshotMsg | DeltaMsg) {
       updateSidebar();
       updateAgentTab();
       updateAgentOverlay();
+      updateFactionOverlay();
       deltasSinceUpdate = 0;
     }
   }
@@ -143,7 +146,8 @@ function updateHUD() {
     document.getElementById('weather-display')!.textContent = weather;
     _prevWeather = weather;
   }
-  const ac = state.agents.size;
+  let ac = 0;
+  state.agents.forEach(a => { if (!a.npc_type) ac++; });
   if (ac !== _prevAgentCount) {
     document.getElementById('agent-count')!.textContent = String(ac);
     _prevAgentCount = ac;
@@ -318,6 +322,24 @@ document.getElementById('tab-detailed')!.addEventListener('click', () => {
   updateAgentTab();
 });
 
+// Overlay tab switching
+document.getElementById('ov-tab-agents')!.addEventListener('click', () => {
+  overlayTab = 'agents';
+  document.getElementById('ov-agents-pane')!.style.display = 'contents';
+  document.getElementById('ov-factions-pane')!.style.display = 'none';
+  document.getElementById('ov-tab-agents')!.classList.add('ov-tab-active');
+  document.getElementById('ov-tab-factions')!.classList.remove('ov-tab-active');
+});
+
+document.getElementById('ov-tab-factions')!.addEventListener('click', () => {
+  overlayTab = 'factions';
+  document.getElementById('ov-agents-pane')!.style.display = 'none';
+  document.getElementById('ov-factions-pane')!.style.display = 'flex';
+  document.getElementById('ov-tab-factions')!.classList.add('ov-tab-active');
+  document.getElementById('ov-tab-agents')!.classList.remove('ov-tab-active');
+  updateFactionOverlay();
+});
+
 // Toggle agent info overlay with Tab key (capture phase to beat Phaser)
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Tab') {
@@ -325,9 +347,10 @@ document.addEventListener('keydown', (e) => {
     e.stopPropagation();
     agentOverlayOpen = !agentOverlayOpen;
     const overlay = document.getElementById('agent-info-overlay')!;
-    overlay.style.display = agentOverlayOpen ? 'block' : 'none';
+    overlay.classList.toggle('open', agentOverlayOpen);
     if (agentOverlayOpen) {
       updateAgentOverlay();
+      updateFactionOverlay();
       if (overlaySelectedId) updateOverlayDetail();
     } else {
       overlaySelectedId = '';
@@ -532,6 +555,84 @@ function updateAgentOverlay() {
       card.remove();
       _ovCards.delete(id);
     }
+  }
+}
+
+// ─── Faction overlay ─────────────────────────────────────────────────────────
+
+const _ovFactionCards = new Map<string, HTMLElement>();
+
+function updateFactionOverlay() {
+  if (!agentOverlayOpen || overlayTab !== 'factions') return;
+  const grid = document.getElementById('faction-info-grid')!;
+  const currentIds = new Set<string>();
+
+  for (const f of state.factions.values()) {
+    currentIds.add(f.id);
+    let card = _ovFactionCards.get(f.id);
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'ov-faction-card';
+      grid.appendChild(card);
+      _ovFactionCards.set(f.id, card);
+    }
+
+    const leaderAgent = f.leader_id ? state.agents.get(f.leader_id) : null;
+    const leaderName = leaderAgent ? leaderAgent.name : (f.leader_id ? 'unknown' : '—');
+
+    const memberChips = f.members.map(mid => {
+      const ma = state.agents.get(mid);
+      if (!ma) return '';
+      const isLeader = mid === f.leader_id;
+      const cls = ['ov-member-chip', isLeader ? 'leader' : '', ma.is_online ? '' : 'offline'].filter(Boolean).join(' ');
+      return `<span class="${cls}" data-agent-id="${mid}">${escHtml(ma.name)}${isLeader ? ' ★' : ''}</span>`;
+    }).filter(Boolean).join('');
+
+    const diploEntries = Object.entries(f.diplomacy ?? {});
+    const diploHtml = diploEntries.length
+      ? diploEntries.map(([fid, stance]) => {
+          const tf = state.factions.get(fid);
+          const tfName = tf ? tf.name : fid;
+          return `<span class="ov-diplo-chip ov-diplo-${stance}">${escHtml(tfName)}: ${stance}</span>`;
+        }).join('')
+      : '<span style="color:#445;font-size:9px">none declared</span>';
+
+    const foundedStr = f.founded != null ? `Founded tick ${f.founded}` : '';
+
+    card.innerHTML = `
+      <div class="ov-faction-header">
+        <div class="agent-dot" style="background:${f.color}"></div>
+        <span class="ov-faction-name">${escHtml(f.name)}</span>
+      </div>
+      <div class="ov-faction-sub">${foundedStr}${foundedStr ? ' &middot; ' : ''}Leader: ${escHtml(leaderName)}</div>
+      <div class="ov-faction-section">Members (${f.members.length})</div>
+      <div class="ov-faction-members">${memberChips || '<span style="color:#445;font-size:9px">none</span>'}</div>
+      <div class="ov-faction-section">Diplomacy</div>
+      <div class="ov-diplo-list">${diploHtml}</div>
+    `;
+
+    // Member chips → switch to agents tab and select that agent
+    card.querySelectorAll<HTMLElement>('[data-agent-id]').forEach(el => {
+      el.addEventListener('click', () => {
+        const aid = el.dataset.agentId!;
+        overlayTab = 'agents';
+        document.getElementById('ov-agents-pane')!.style.display = 'contents';
+        document.getElementById('ov-factions-pane')!.style.display = 'none';
+        document.getElementById('ov-tab-agents')!.classList.add('ov-tab-active');
+        document.getElementById('ov-tab-factions')!.classList.remove('ov-tab-active');
+        overlaySelectedId = aid;
+        selectedAgentId = aid;
+        scene?.followAgent(aid);
+        scene?.setSelectedId(aid);
+        updateAgentOverlay();
+        updateOverlayDetail();
+        _ovCards.get(aid)?.classList.add('ov-selected');
+      });
+    });
+  }
+
+  for (const [id, card] of _ovFactionCards) {
+    if (!currentIds.has(id)) { card.remove(); _ovFactionCards.delete(id); }
   }
 }
 
