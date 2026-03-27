@@ -17,14 +17,24 @@ AICiv is a distributed AI civilization simulation with three components communic
 ./setup.sh  # installs all dependencies
 ```
 
+### MongoDB (Docker — required for persistence)
+```bash
+docker run -d --name aiciv-mongo -p 27017:27017 --restart unless-stopped mongo:7
+# Stop:    docker stop aiciv-mongo
+# Restart: docker start aiciv-mongo
+# Logs:    docker logs aiciv-mongo
+```
+
 ### Server (Go)
 ```bash
 cd server
-go run .                        # start on :8080
-go run . -seed 12345 -addr :8080  # with options
-go test ./... -v                # run all tests
-go test ./game/ -v -run TestName  # run a single test
-go mod tidy                     # sync dependencies
+go run . --mongo mongodb://localhost:27017   # start with MongoDB persistence
+go run . --save world.json                  # start with JSON persistence (no Docker needed)
+go run .                                    # start fresh, no persistence
+go run . -seed 12345 -addr :8080            # with options
+go test ./... -v                            # run all tests
+go test ./game/ -v -run TestName            # run a single test
+go mod tidy                                 # sync dependencies
 ```
 
 ### Viewer (TypeScript)
