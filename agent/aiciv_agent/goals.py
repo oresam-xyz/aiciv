@@ -591,6 +591,132 @@ class FollowGoal(Goal):
         return base
 
 
+# ── DeliverGoal ──────────────────────────────────────────────────────────────
+
+class DeliverGoal(Goal):
+    """Navigate to a named agent and offer a trade.
+
+    Like FollowGoal but ends with a trade_offer action instead of completing
+    on arrival. The receiving agent can accept or reject via their own decision loop.
+    """
+
+    def __init__(
+        self,
+        tick: int,
+        target_name: str,
+        offer_items: list[tuple[str, int]],
+        request_items: list[tuple[str, int]] | None = None,
+    ):
+        super().__init__(tick)
+        self.target_name = target_name
+        self.offer_items = offer_items          # [(item, count), ...]
+        self.request_items = request_items or []
+        self._no_target_ticks = 0
+        self._last_known_pos: Optional[Vec2] = None
+        self._offer_sent = False
+
+    def next_action(self, perception: Perception) -> Optional[ActionBody]:
+        if self.status != GoalStatus.ACTIVE:
+            return None
+
+        # Already sent the offer — mark complete
+        if self._offer_sent:
+            self.status = GoalStatus.COMPLETED
+            return None
+
+        pos = perception.self_.position
+        inv = {is_.item: is_.count for is_ in perception.self_.inventory}
+
+        # Validate we still have the items to offer
+        for item, count in self.offer_items:
+            if item and inv.get(item, 0) < count:
+                self.status = GoalStatus.FAILED
+                return None
+
+        target = next(
+            (a for a in perception.visible.agents
+             if a.name.lower() == self.target_name.lower()),
+            None,
+        )
+
+        if target is None:
+            self._no_target_ticks += 1
+            if self._no_target_ticks > 30:
+                self.status = GoalStatus.FAILED
+                return None
+            if self._last_known_pos is not None:
+                return ActionBody(kind="move", position=self._last_known_pos)
+            return ActionBody(
+                kind="move",
+                position=Vec2(
+                    x=pos.x + random.uniform(-15, 15),
+                    y=pos.y + random.uniform(-15, 15),
+                ),
+            )
+
+        self._no_target_ticks = 0
+        self._last_known_pos = target.position
+
+        if _dist(pos, target.position) < 5.0:
+            # Build ItemStack-like dicts for the action
+            from aiciv_agent.protocol import ItemStack
+            offer = [ItemStack(item=i, count=c) for i, c in self.offer_items if i]
+            request = [ItemStack(item=i, count=c) for i, c in self.request_items if i and c > 0]
+            self._offer_sent = True
+            return ActionBody(
+                kind="trade_offer",
+                target_id=target.id,
+                offer_items=offer,
+                request_items=request,
+            )
+
+        return ActionBody(kind="move", position=target.position)
+
+    def describe(self) -> str:
+        items_str = ", ".join(f"{c}x{i}" for i, c in self.offer_items if i)
+        return f"deliver {items_str} to {self.target_name}"
+
+
+# ── TradeAcceptGoal ──────────────────────────────────────────────────────────
+
+class TradeAcceptGoal(Goal):
+    """Accept a pending trade offer from a specific agent."""
+
+    def __init__(self, tick: int, from_id: str, from_name: str):
+        super().__init__(tick)
+        self.from_id = from_id
+        self.from_name = from_name
+
+    def next_action(self, perception: Perception) -> Optional[ActionBody]:
+        if self.status != GoalStatus.ACTIVE:
+            return None
+        self.status = GoalStatus.COMPLETED
+        return ActionBody(kind="trade_accept", target_id=self.from_id)
+
+    def describe(self) -> str:
+        return f"trade_accept from {self.from_name}"
+
+
+# ── TradeRejectGoal ──────────────────────────────────────────────────────────
+
+class TradeRejectGoal(Goal):
+    """Decline a pending trade offer from a specific agent."""
+
+    def __init__(self, tick: int, from_id: str, from_name: str):
+        super().__init__(tick)
+        self.from_id = from_id
+        self.from_name = from_name
+
+    def next_action(self, perception: Perception) -> Optional[ActionBody]:
+        if self.status != GoalStatus.ACTIVE:
+            return None
+        self.status = GoalStatus.COMPLETED
+        return ActionBody(kind="trade_reject", target_id=self.from_id)
+
+    def describe(self) -> str:
+        return f"trade_reject from {self.from_name}"
+
+
 # ── RestGoal ────────────────────────────────────────────────────────────────
 
 class RestGoal(Goal):
@@ -1099,6 +1225,18 @@ def parse_goal(goal_dict: dict, tick: int) -> Goal:
         if not target_name:
             return WanderGoal(tick)
         return FollowGoal(tick, target_name, then_goal)
+
+    elif goal_type == "deliver":
+        offer = [(goal_dict.get("offer_item", ""), goal_dict.get("offer_quantity", 1))]
+        request_item = goal_dict.get("request_item", "")
+        request = [(request_item, goal_dict.get("request_quantity", 1))] if request_item else None
+        return DeliverGoal(tick, goal_dict.get("target_name", ""), offer, request)
+
+    elif goal_type == "trade_accept":
+        return TradeAcceptGoal(tick, goal_dict.get("from_agent_id", ""), goal_dict.get("from_agent_name", ""))
+
+    elif goal_type == "trade_reject":
+        return TradeRejectGoal(tick, goal_dict.get("from_agent_id", ""), goal_dict.get("from_agent_name", ""))
 
     else:
         return WanderGoal(tick)

@@ -33,6 +33,7 @@ from .persona import Persona, Role, Mission, generate_name, generate_persona
 from .roles import available_mechanical_roles, MECHANICAL_ROLE_NAMES
 from .goals import (
     GoalExecutor, GoalStatus, parse_goal, FollowGoal,
+    DeliverGoal, TradeAcceptGoal,
     RECIPES, RESOURCE_YIELDS, BUILDING_COSTS,
 )
 
@@ -65,7 +66,8 @@ GOAL_SCHEMA = {
                         "gather", "explore", "craft", "build", "construct",
                         "hunt", "socialize", "rest", "wander", "go_to",
                         "invent", "form_faction", "join_faction",
-                        "invite_faction", "diplomacy", "follow"
+                        "invite_faction", "diplomacy", "follow",
+                        "deliver", "trade_accept", "trade_reject"
                     ]
                 },
                 "resource": {"type": "string"},
@@ -123,7 +125,22 @@ GOAL_SCHEMA = {
                         "equip_slot": {"type": "string"},
                         "requires_building": {"type": "string"}
                     }
-                }
+                },
+                "offer_item": {
+                    "type": "string",
+                    "description": "Item you are offering in a deliver goal."
+                },
+                "offer_quantity": {"type": "integer"},
+                "request_item": {
+                    "type": "string",
+                    "description": "Item you want in return (optional, for deliver goal)."
+                },
+                "request_quantity": {"type": "integer"},
+                "from_agent_id": {
+                    "type": "string",
+                    "description": "Agent ID for trade_accept or trade_reject goal."
+                },
+                "from_agent_name": {"type": "string"}
             }
         },
         "speak": {
@@ -166,6 +183,15 @@ GOAL TYPES:
                    Move toward a named agent. Use when invited to join someone.
                    On arrival, optionally execute any other goal (gather, build, craft, farm, etc.).
                    Examples: follow Alice then gather flint together; follow Bob then help build a campfire.
+  deliver        → target_name: agent name (required), offer_item: item name, offer_quantity: int,
+                   request_item: item name (optional), request_quantity: int (optional)
+                   Move to a named agent and offer them a trade. Use after crafting or gathering
+                   something for someone, or when you have surplus items another agent needs.
+                   Examples: deliver rope×3 to Bob; deliver flint_knife×1 to Alice for wood_log×5.
+  trade_accept   → from_agent_name: str, from_agent_id: str
+                   Accept a pending trade offer from another agent.
+  trade_reject   → from_agent_name: str, from_agent_id: str
+                   Decline a pending trade offer from another agent.
   rest           → (no params) rest until energy is high
   wander         → (no params) explore randomly nearby
   go_to          → x: number, y: number
@@ -195,9 +221,10 @@ NIGHT (hours 20:00–06:00) IS EXTREMELY DANGEROUS:
   - Their attacks deal 1.5× damage in darkness.
   - Your energy drains faster at night — you tire quickly.
   SURVIVAL RULE: Before hour 19:00, stop what you're doing and prepare for night:
-    1. Find or build a SHELTER (blocks mob pathing and keeps you safe).
-    2. If no shelter exists nearby, at minimum cluster with other agents — there is safety in numbers.
-    3. If caught outside with no weapon, FLEE toward other agents or structures immediately.
+    1. Build a SHELTER (goal: `build shelter`, costs 10 wood_log + 5 fiber) or find an existing one.
+       Staying within 4 units of a shelter means hostile mobs will NOT target you.
+    2. If no shelter exists, cluster tightly with armed agents — mobs pick off stragglers first.
+    3. If caught outside, FLEE toward any shelter or armed agent immediately.
     4. Warn nearby agents: "Night is coming — we need shelter!"
   Dawn (06:00) is safe again. Resume normal activity then.
 
@@ -227,6 +254,9 @@ SPEECH:
   - Greet agents you haven't met. Comment on what you're doing. Warn others of danger.
   - React to what others say — if someone speaks to you, respond!
   - Coordinate: ask for help, offer trades, suggest teaming up. If invited, use the follow goal to actually join them — add a then_goal to do the activity together!
+  - Ask for items: "Bob, can you bring me rope? I'll trade you berries."
+  - Offer services: "I can craft weapons if anyone needs one."
+  - Follow through: if you promised or agreed to craft/deliver something, do it — chain craft then deliver goals.
   - You are a social being, not a silent robot. Talk when others are nearby.
 """).strip()
 
@@ -271,6 +301,7 @@ class OllamaAgent(AgentClient):
         self._pending_goal_task: asyncio.Task | None = None
         self._pending_goal_perception: Perception | None = None
         self._pending_faction_invite: dict | None = None
+        self._pending_trade_offer: dict | None = None
         self._llm_wander_target: Vec2 | None = None
         self._invited_agents: set[str] = set()
 
@@ -294,6 +325,7 @@ class OllamaAgent(AgentClient):
         self._pending_goal_task = None
         self._pending_goal_perception = None
         self._pending_faction_invite = None
+        self._pending_trade_offer = None
         self._llm_wander_target = None
         self._invited_agents = set()
 
@@ -302,6 +334,12 @@ class OllamaAgent(AgentClient):
             self._pending_faction_invite = msg
             logger.info("[%s] faction invite from %s to join %s",
                         self.name, msg.get("from_name"), msg.get("faction_name"))
+
+    async def on_trade_offer(self, msg: dict) -> None:
+        self._pending_trade_offer = msg
+        logger.info("[%s] trade offer from %s: offers %s wants %s",
+                    self.name, msg.get("from_name"),
+                    msg.get("offer_items"), msg.get("request_items"))
 
     # ── Interrupt checks (survival, combat, auto-craft, faction) ─────────
 
@@ -321,7 +359,6 @@ class OllamaAgent(AgentClient):
         return AgentResponse(
             thought="I am a natural leader — it's time to found my own faction.",
             action=ActionBody(kind="form_faction"),
-            speak="I hereby found a new faction! Who will join me?",
         )
 
     def _auto_invite_faction_action(self, p: Perception) -> AgentResponse | None:
@@ -343,7 +380,6 @@ class OllamaAgent(AgentClient):
         return AgentResponse(
             thought=f"I should invite {target.name} to join my faction.",
             action=ActionBody(kind="invite_faction", target_id=target.id),
-            speak=f"Join my faction, {target.name}!",
         )
 
     def _faction_invite_action(self, p: Perception) -> AgentResponse | None:
@@ -678,6 +714,7 @@ class OllamaAgent(AgentClient):
             or p.self_.health < 40
             or p.self_.hunger < 20
             or p.self_.thirst < 20
+            or self._pending_trade_offer is not None
         )
 
     async def _select_goal(self, p: Perception) -> tuple:
@@ -756,10 +793,9 @@ class OllamaAgent(AgentClient):
                 self._conversation_turns.pop(0)
 
             goal = parse_goal(goal_data, p.tick)
-            # Seed FollowGoal with the target's current position so it can
-            # navigate toward them even if they've moved out of vision range
-            # by the time the goal starts executing.
-            if isinstance(goal, FollowGoal):
+            # Seed FollowGoal / DeliverGoal with the target's current position
+            # so they can navigate even if the target moves out of vision range.
+            if isinstance(goal, (FollowGoal, DeliverGoal)):
                 target = next(
                     (a for a in p.visible.agents
                      if a.name.lower() == goal.target_name.lower()),
@@ -802,6 +838,58 @@ class OllamaAgent(AgentClient):
             "  Use role_change to switch. You hold ONE role at a time."
         )
 
+        # Crafting readiness — compute what's craftable now vs. one step away
+        inv_dict = {is_.item: is_.count for is_ in s.inventory}
+        has_weapon = bool(s.equipment.weapon)
+        visible_building_types = {b.type for b in p.visible.buildings}
+
+        # Weapon recipes listed first so they appear top of can_craft
+        _WEAPON_RECIPES = ["flint_knife", "stone_sword", "stone_axe", "stone_pickaxe"]
+        _recipe_priority = _WEAPON_RECIPES + [r for r in RECIPES if r not in _WEAPON_RECIPES]
+
+        can_craft_lines = []
+        almost_lines = []
+        for recipe_id in _recipe_priority:
+            recipe = RECIPES.get(recipe_id)
+            if not recipe:
+                continue
+            requires = recipe.get("requires", "")
+            if requires and requires not in visible_building_types:
+                continue
+            missing: dict[str, int] = {}
+            for item, qty in recipe["inputs"].items():
+                shortfall = qty - inv_dict.get(item, 0)
+                if shortfall > 0:
+                    missing[item] = shortfall
+            if not missing:
+                can_craft_lines.append(f"  ✓ {recipe_id}")
+            elif sum(missing.values()) <= 4 and len(missing) <= 2:
+                needs = ", ".join(f"{n}×{i}" for i, n in missing.items())
+                almost_lines.append(f"  ~ {recipe_id} (need {needs})")
+
+        craft_lines = can_craft_lines[:6] + almost_lines[:4]
+        if not has_weapon:
+            craft_header = "⚠ NO WEAPON — CRAFT ONE NOW. Craftable / almost ready:"
+        elif craft_lines:
+            craft_header = "CRAFTING OPPORTUNITIES:"
+        else:
+            craft_header = ""
+        craft_section = (craft_header + "\n" + "\n".join(craft_lines)) if craft_header else ""
+
+        # Combat hint — if armed and hostiles visible, surface hunt opportunity
+        armed_hostiles = [
+            a for a in p.visible.agents
+            if a.stance == "hostile" and a.npc_type in ("wolf", "deer", "boar", "bear")
+        ]
+        combat_hint = ""
+        if has_weapon and armed_hostiles:
+            closest_h = min(armed_hostiles, key=lambda a: _dist(s.position, a.position))
+            dist_h = _dist(s.position, closest_h.position)
+            combat_hint = (
+                f"HUNT OPPORTUNITY: {closest_h.npc_type} at {dist_h:.0f}u — you are armed, "
+                f"consider hunt goal for meat/hide."
+            )
+
         # Nearby resources — summarized by type and distance, no IDs
         res_summary: dict[str, list[float]] = {}
         for r in p.visible.resources:
@@ -813,6 +901,17 @@ class OllamaAgent(AgentClient):
             nearest = min(dists)
             res_lines.append(f"  {rtype}: {len(dists)} nearby (nearest {nearest:.0f}u)")
         res_str = "\n".join(res_lines) or "  none visible"
+
+        # Build relationship lookup by agent id for quick access
+        _rel_by_id = {r.agent_id: r for r in p.memory.relationships}
+
+        def _trust_label(trust: float) -> str:
+            if trust >= 0.6:  return "close ally"
+            if trust >= 0.3:  return "friendly"
+            if trust >= 0.05: return "acquaintance"
+            if trust > -0.05: return "stranger"
+            if trust > -0.3:  return "distrusted"
+            return "hostile"
 
         # Nearby agents — simplified, with roles and threat indicators
         agents = []
@@ -831,10 +930,23 @@ class OllamaAgent(AgentClient):
             if a.stance == "hostile":
                 threat_label = " ⚠HOSTILE"
                 threat_count += 1
-            agents.append(f"  {a.name}{npc_label}{role_label}{faction_label} ({a.health:.0f}hp, {dist:.0f}u){threat_label}")
+            rel = _rel_by_id.get(a.id)
+            trust_label = f" [{_trust_label(rel.trust)}]" if rel and not a.npc_type else ""
+            agents.append(f"  {a.name}{npc_label}{role_label}{faction_label}{trust_label} ({a.health:.0f}hp, {dist:.0f}u){threat_label}")
         agents_str = "\n".join(agents) or "  none nearby"
         if threat_count > 0 and not s.equipment.weapon:
             agents_str += f"\n  >>> {threat_count} HOSTILE nearby and you are UNARMED — prioritize crafting a weapon!"
+
+        # Known agents (relationship history)
+        known_rels = sorted(p.memory.relationships, key=lambda r: abs(r.trust), reverse=True)[:10]
+        if known_rels:
+            rel_lines = [
+                f"  {r.agent_name}: {_trust_label(r.trust)} ({r.trust:+.2f})"
+                for r in known_rels
+            ]
+            known_agents_str = "\n".join(rel_lines)
+        else:
+            known_agents_str = "  none yet — meet others to build relationships"
 
         # Nearby buildings
         buildings = []
@@ -968,6 +1080,55 @@ class OllamaAgent(AgentClient):
         if invented_str:
             invented_section = f"\n            INVENTED RECIPES YOU KNOW:\n            {invented_str}\n"
 
+        craft_section_block = f"\n            {craft_section}\n" if craft_section else ""
+        combat_hint_block = f"\n            {combat_hint}\n" if combat_hint else ""
+
+        # Help request detection — scan recent chat for agents asking for items/recipes
+        _REQUEST_VERBS = ("need", "want", "can you", "could you", "bring me",
+                          "craft me", "make me", "get me")
+        help_hint = ""
+        for entry in reversed(self._chat_history[-5:]):
+            entry_lower = entry.lower()
+            if not any(v in entry_lower for v in _REQUEST_VERBS):
+                continue
+            for recipe_name in RECIPES:
+                if recipe_name.replace("_", " ") in entry_lower or recipe_name in entry_lower:
+                    m = re.match(r"\s*\[([^\]]+)\]:", entry)
+                    requester = m.group(1) if m else None
+                    if requester and requester.lower() != self.name.lower():
+                        help_hint = (
+                            f"HELP REQUEST: {requester} seems to need {recipe_name}. "
+                            f"If you can help: craft {recipe_name} then use deliver goal "
+                            f"with target_name=\"{requester}\" offer_item=\"{recipe_name}\"."
+                        )
+                    break
+            if help_hint:
+                break
+
+        # Pending trade offer section
+        trade_section = ""
+        if self._pending_trade_offer:
+            pof = self._pending_trade_offer
+            from_name = pof.get("from_name", "someone")
+            from_id   = pof.get("from_id", "")
+            offer_str = ", ".join(
+                f"{i.get('item','?')}×{i.get('count',1)}"
+                for i in pof.get("offer_items", [])
+            )
+            want_str  = ", ".join(
+                f"{i.get('item','?')}×{i.get('count',1)}"
+                for i in pof.get("request_items", [])
+            )
+            trade_section = (
+                f"PENDING TRADE OFFER from {from_name}: "
+                f"offering [{offer_str or 'nothing'}], wanting [{want_str or 'nothing'}]. "
+                f"Use trade_accept (from_agent_id=\"{from_id}\", from_agent_name=\"{from_name}\") "
+                f"to accept, or trade_reject to decline."
+            )
+
+        help_hint_block = f"\n            {help_hint}\n" if help_hint else ""
+        trade_section_block = f"\n            {trade_section}\n" if trade_section else ""
+
         return textwrap.dedent(f"""
             === STATUS (Tick {p.tick}) ===
             Time: Day {p.time.day}, {hour_str}  Weather: {p.time.weather}  Biome: {biome}{night_warning}
@@ -976,12 +1137,15 @@ class OllamaAgent(AgentClient):
             Equipped: {equip}
             Faction: {faction}
             Skills: {', '.join(f'{k} lv{v}' for k, v in s.skills.items()) if s.skills else 'none'}
-
+            {craft_section_block}
             NEARBY RESOURCES:
             {res_str}
 
             NEARBY AGENTS:
             {agents_str}
+            {combat_hint_block}
+            KNOWN AGENTS (relationship history):
+            {known_agents_str}
 
             NEARBY BUILDINGS:
             {buildings_str}
@@ -991,7 +1155,7 @@ class OllamaAgent(AgentClient):
 
             EVENTS:
             {events_str}
-            {invented_section}
+            {trade_section_block}{help_hint_block}{invented_section}
             {roles_section}
 
             CURRENT GOAL: {current_str} (status: {current_status})
