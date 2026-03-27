@@ -105,13 +105,14 @@ function handleMessage(msg: SnapshotMsg | DeltaMsg) {
     state.applyDelta(msg);
     updateHUD();
     updateControlState();
+    // Selected agent detail updates every delta for a live feed
+    if (selectedAgentId) updateAgentDetail();
+    if (overlaySelectedId) updateOverlayDetail();
     deltasSinceUpdate++;
     if (deltasSinceUpdate >= 10) {
       updateSidebar();
       updateAgentTab();
       updateAgentOverlay();
-      updateOverlayDetail();
-      if (selectedAgentId) updateAgentDetail();
       deltasSinceUpdate = 0;
     }
   }

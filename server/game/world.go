@@ -783,6 +783,25 @@ type ActionBody struct {
 }
 
 func (w *World) processAction(a *Agent, ab ActionBody) {
+	// Idempotency: ignore re-sends of the same in-progress action so the agent
+	// can safely resend without resetting the server-side tick countdown.
+	if p := a.Pending; p != nil {
+		switch ab.Kind {
+		case "gather", "mine":
+			if p.Kind == ab.Kind && p.TargetID == ab.TargetID {
+				return
+			}
+		case "craft":
+			if p.Kind == "craft" && p.Recipe == ab.Recipe {
+				return
+			}
+		case "build":
+			if p.Kind == "build" {
+				return
+			}
+		}
+	}
+
 	switch ab.Kind {
 	case "move":
 		w.actionMove(a, ab)

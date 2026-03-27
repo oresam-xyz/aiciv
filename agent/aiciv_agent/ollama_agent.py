@@ -419,6 +419,9 @@ class OllamaAgent(AgentClient):
         if not result.success:
             logger.warning("[%s] action failed: %s", self.name, result.message)
         self._executor.handle_action_result(result)
+        # Wake the decision loop immediately so the agent acts on the next
+        # perception rather than sleeping out the full decision_interval.
+        self._perception_event.set()
 
     # ── Main decide loop ─────────────────────────────────────────────────
 
@@ -467,12 +470,9 @@ class OllamaAgent(AgentClient):
                 return self._dedup_speech(_with_goal(action))
             else:
                 # Goal is active but waiting (e.g. multi-tick server action in
-                # progress). Send an explicit wait so the server doesn't show idle.
-                g = self._executor.current_goal
-                return _with_goal(AgentResponse(
-                    thought=f"WAITING: {g.describe() if g else '...'}",
-                    action=ActionBody(kind="wait"),
-                ))
+                # progress). Return None — sending anything would cancel the
+                # pending server action.
+                return None
 
         # 4. Need new goal → kick off LLM in background, wander while waiting
         if self._pending_goal_task is None or self._pending_goal_task.done():
