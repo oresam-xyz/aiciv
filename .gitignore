@@ -1,0 +1,29 @@
+# Go
+server/server
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Node
+node_modules/
+viewer/dist/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+*.swp
+
+# Test results
+test-results/
+
+# Env
+.env
+.venv/

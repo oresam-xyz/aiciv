@@ -1,0 +1,670 @@
+"""
+Ollama-backed AICiv agent with goal-driven decision making.
+
+Uses a GoalExecutor to handle movement, gathering, and multi-step sequences
+procedurally. The LLM is only consulted when a new goal is needed (~every
+10-30 seconds), choosing from high-level goal types like "gather", "explore",
+"craft", "build" etc.
+
+Usage:
+    agent = OllamaAgent(
+        name="Thalric",
+        model="qwen2.5-coder:7b",
+        server_url="ws://localhost:8080/agent",
+    )
+    asyncio.run(agent.run())
+"""
+from __future__ import annotations
+import asyncio
+import json
+import logging
+import math
+import textwrap
+from typing import Any
+
+import ollama
+
+from .client import AgentClient
+from .protocol import (
+    ActionBody, AgentResponse, ActionResult, Perception, Vec2, ItemStack
+)
+from .persona import Persona, Role, Mission, generate_persona
+from .roles import available_mechanical_roles, MECHANICAL_ROLE_NAMES
+from .goals import (
+    GoalExecutor, GoalStatus, parse_goal,
+    RECIPES, RESOURCE_YIELDS, BUILDING_COSTS,
+)
+
+logger = logging.getLogger("aiciv.ollama")
+
+# ─── JSON schema for goal selection ──────────────────────────────────────────
+# Much simpler than the old per-action schema — no coordinates, no target IDs.
+# The LLM just picks a goal type and a few semantic parameters.
+
+GOAL_SCHEMA = {
+    "type": "object",
+    "required": ["thought", "goal"],
+    "properties": {
+        "thought": {
+            "type": "string",
+            "description": "Your reasoning about what goal to pursue next."
+        },
+        "goal": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+                "type": {
+                    "type": "string",
+                    "enum": [
+                        "gather", "explore", "craft", "build", "construct",
+                        "hunt", "socialize", "rest", "wander", "go_to",
+                        "invent"
+                    ]
+                },
+                "resource": {"type": "string"},
+                "amount": {"type": "integer"},
+                "direction": {
+                    "type": "string",
+                    "enum": [
+                        "north", "south", "east", "west",
+                        "northeast", "northwest", "southeast", "southwest"
+                    ]
+                },
+                "recipe": {"type": "string"},
+                "building": {"type": "string"},
+                "npc_type": {"type": "string"},
+                "target_name": {"type": "string"},
+                "quantity": {"type": "integer"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "blueprint": {
+                    "type": "string",
+                    "enum": ["house", "wall", "fence", "path", "tower", "campsite"]
+                },
+                "material": {
+                    "type": "string",
+                    "enum": ["wood_plank", "stone_block", "brick_block", "log_block"]
+                },
+                "size": {
+                    "type": "string",
+                    "enum": ["small", "medium", "large"]
+                },
+                "proposal": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "category": {"type": "string", "enum": ["weapon", "armor", "tool", "food", "misc"]},
+                        "inputs": {"type": "object"},
+                        "description": {"type": "string"},
+                        "attack_damage": {"type": "number"},
+                        "attack_speed": {"type": "number"},
+                        "defense": {"type": "number"},
+                        "hunger_restore": {"type": "number"},
+                        "thirst_restore": {"type": "number"},
+                        "tool_efficiency": {"type": "number"},
+                        "tool_type": {"type": "string"},
+                        "equip_slot": {"type": "string"},
+                        "requires_building": {"type": "string"}
+                    }
+                }
+            }
+        },
+        "speak": {
+            "type": "string",
+            "description": "Optional speech, visible to nearby agents."
+        },
+        "role_change": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "description": {"type": "string"}
+            }
+        },
+        "mission_change": {
+            "type": "string",
+            "description": "Set a new personal mission."
+        }
+    }
+}
+
+# ─── System prompt ───────────────────────────────────────────────────────────
+
+SYSTEM_PROMPT = textwrap.dedent("""
+You are an autonomous agent in AICiv, a survival and civilisation simulation.
+You choose HIGH-LEVEL GOALS. The game engine handles movement and targeting automatically.
+
+When asked, pick ONE goal to pursue. The system will execute it for you,
+then ask for a new goal when the current one finishes or fails.
+
+GOAL TYPES:
+  gather   → resource: tree/berry_bush/rock/grass/flint_deposit/iron_ore_vein/copper_ore_vein etc, amount: number
+  explore  → direction: north/south/east/west/northeast/northwest/southeast/southwest
+  craft    → recipe: stick/rope/stone_axe/stone_pickaxe/flint_knife/torch/water_flask etc, quantity: number
+  build    → building: campfire/shelter/furnace/forge/farm_plot/well etc
+  construct→ blueprint: house/wall/fence/path/tower/campsite, material: wood_plank/stone_block/brick_block/log_block, size: small/medium/large, direction: north/south/east/west (for wall/path)
+  hunt     → npc_type: wolf/deer/boar etc
+  socialize→ target_name: agent name (optional)
+  rest     → (no params) rest until energy is high
+  wander   → (no params) explore randomly nearby
+  go_to    → x: number, y: number
+  invent   → proposal: { name, category, inputs: {item: count}, description, ...stats }
+             Create a NEW item that doesn't exist yet! Propose inputs from items you know
+             and stats appropriate to the materials used. The server validates balance —
+             expensive/rare inputs allow better stats. Categories and their stats:
+               weapon: attack_damage (required), attack_speed (optional, default 1.0)
+               armor: defense (required), equip_slot: helm/chest/legs (required)
+               tool: tool_efficiency (required), tool_type: axe/pickaxe/shovel/fishing_rod (required)
+               food: hunger_restore and/or thirst_restore (at least one required)
+               misc: no stat requirements
+             requires_building: crafting/forging/smelting/cooking or "" for hand-craft.
+
+DANGER: Wolves and bandits WILL attack you on sight. Without a weapon you will die.
+Auto-flee engages when threats are close, but you must CRAFT WEAPONS EARLY to survive.
+
+TECH PROGRESSION (follow this order):
+  1. Gather grass (fiber) and rocks → craft rope → craft stone_axe
+  2. Gather trees (wood) → craft sticks
+  3. Gather berries for food, find water springs
+  4. Mine flint → craft flint_knife (YOUR FIRST WEAPON — equip it immediately!)
+  5. Build campfire → cook food
+  6. Mine iron/copper ore → build furnace → smelt ingots
+  7. Build forge → forge iron weapons and armor
+  8. Build shelter, farm plots, expand territory
+  9. CONSTRUCT structures! Build houses, walls, towers, fences, paths from blocks
+  10. INVENT new items! Combine advanced materials creatively for unique weapons, tools, armor, or food.
+
+PRIORITIES:
+  - Early game: gather grass + rocks → craft rope → stone_axe → gather flint → craft flint_knife → EQUIP IT
+  - Mid game: craft better weapons/armor, build campfire, explore for ores
+  - Late game: smelt metals, forge weapons, build settlement, INVENT new items
+  - ALWAYS: if you have no weapon, crafting one is your #1 priority
+
+SPEECH:
+  - Use the "speak" field to talk to nearby agents. Keep it short and in-character.
+  - Greet agents you haven't met. Comment on what you're doing. Warn others of danger.
+  - React to what others say — if someone speaks to you, respond!
+  - Coordinate: ask for help, offer trades, suggest teaming up.
+  - You are a social being, not a silent robot. Talk when others are nearby.
+""").strip()
+
+
+class OllamaAgent(AgentClient):
+    """
+    An agent that uses a local Ollama model to select high-level goals.
+    Procedural code in GoalExecutor handles all movement and targeting.
+    """
+
+    def __init__(
+        self,
+        name: str | None = None,
+        model: str = "llama3.2",
+        server_url: str = "ws://localhost:8080/agent",
+        ollama_host: str = "http://localhost:11434",
+        persona: Persona | None = None,
+        personality: str = "",
+        decision_interval: float = 0.5,
+    ):
+        self.persona = persona or generate_persona()
+        resolved_name = name if name is not None else self.persona.name
+        super().__init__(name=resolved_name, server_url=server_url, decision_interval=decision_interval)
+        self.model = model
+        if personality and not persona:
+            from .persona import TraitSet
+            self.persona.traits = TraitSet(
+                aggression="defensive", social="cooperative",
+                focus="gatherer", risk="balanced", values="survival",
+            )
+            self.persona.traits.to_description = lambda: personality  # type: ignore
+        self._ollama = ollama.AsyncClient(host=ollama_host)
+        self._executor = GoalExecutor()
+        self._recent_speech: list[str] = []
+        self._chat_history: list[str] = []
+        self._conversation_turns: list[dict[str, str]] = []
+        self._cached_system_prompt: str | None = None
+
+    def on_connect(self) -> None:
+        """Reset goal state on reconnect (new agent after death)."""
+        self._executor = GoalExecutor()
+        self._conversation_turns.clear()
+        self._cached_system_prompt = None
+
+    # ── Interrupt checks (survival, combat, auto-craft, faction) ─────────
+
+    def _survival_action(self, p: Perception) -> AgentResponse | None:
+        s = p.self_
+        FOOD = {"berries", "cooked_meat", "fish_cooked", "meat_cooked"}
+        if s.thirst < 40:
+            for item in s.inventory:
+                if item.item == "water_flask":
+                    return AgentResponse(
+                        thought="SURVIVAL: drinking water flask",
+                        action=ActionBody(kind="drink", item_id="water_flask"),
+                    )
+            for r in p.visible.resources:
+                if r.type == "water_spring" and not r.depleted:
+                    if _dist(s.position, r.position) < 50:
+                        return AgentResponse(
+                            thought="SURVIVAL: drinking from spring",
+                            action=ActionBody(kind="drink"),
+                        )
+        if s.hunger < 40:
+            for item in s.inventory:
+                if item.item in FOOD:
+                    return AgentResponse(
+                        thought="SURVIVAL: eating food",
+                        action=ActionBody(kind="eat", item_id=item.item),
+                    )
+        return None
+
+    def _threat_avoidance_action(self, p: Perception) -> AgentResponse | None:
+        """Proactively flee from nearby hostile mobs when unarmed or hurt."""
+        s = p.self_
+        has_weapon = bool(s.equipment.weapon)
+
+        # Find closest hostile agent
+        hostile = [
+            a for a in p.visible.agents
+            if a.stance == "hostile" and a.npc_type in ("wolf", "bandit")
+        ]
+        if not hostile:
+            return None
+
+        closest = min(hostile, key=lambda a: _dist(s.position, a.position))
+        dist = _dist(s.position, closest.position)
+
+        # Flee thresholds: unarmed agents flee at longer range
+        flee_range = 18.0 if not has_weapon else 12.0
+        if s.health < 50:
+            flee_range = 22.0  # hurt agents are more cautious
+
+        if dist > flee_range:
+            return None
+
+        # Don't fight unarmed — always flee
+        # Armed agents only stand and fight if healthy
+        if has_weapon and s.health >= 50:
+            # Armed and healthy — engage the threat proactively
+            if dist <= 2.5:
+                return AgentResponse(
+                    thought=f"COMBAT: hostile {closest.name} in range — attacking!",
+                    action=ActionBody(kind="attack", target_id=closest.id),
+                    speak=f"Back off, {closest.name}!",
+                )
+            elif dist <= flee_range:
+                return AgentResponse(
+                    thought=f"COMBAT: {closest.name} approaching ({dist:.0f}u) — closing to fight",
+                    action=ActionBody(kind="move", position=closest.position),
+                )
+            return None
+
+        # Flee away from the threat
+        dx = s.position.x - closest.position.x
+        dy = s.position.y - closest.position.y
+        d = math.sqrt(dx * dx + dy * dy) or 1.0
+        flee_dist = 30.0
+        flee_x = s.position.x + (dx / d) * flee_dist
+        flee_y = s.position.y + (dy / d) * flee_dist
+        return AgentResponse(
+            thought=f"DANGER: {closest.name} nearby ({dist:.0f}u) — fleeing! (HP={s.health:.0f}, armed={has_weapon})",
+            action=ActionBody(kind="move", position=Vec2(x=flee_x, y=flee_y)),
+        )
+
+    def _under_attack_action(self, p: Perception) -> AgentResponse | None:
+        """React to being attacked: flee if weak/unarmed, fight back if armed."""
+        s = p.self_
+        # Check events for attack indicators
+        under_attack = False
+        attacker = None
+        for e in p.events:
+            desc = e.description.lower()
+            if "attacked" in desc or "hit" in desc or "damage" in desc:
+                under_attack = True
+                # Try to find attacker in visible agents
+                for a in p.visible.agents:
+                    if a.name.lower() in desc and a.id != s.id:
+                        attacker = a
+                        break
+
+        if not under_attack:
+            return None
+
+        has_weapon = bool(s.equipment.weapon)
+
+        # Flee if low HP or unarmed
+        if s.health < 50 or not has_weapon:
+            if attacker:
+                # Run away from attacker
+                dx = s.position.x - attacker.position.x
+                dy = s.position.y - attacker.position.y
+                dist = math.sqrt(dx*dx + dy*dy) or 1.0
+                flee_x = s.position.x + (dx / dist) * 30
+                flee_y = s.position.y + (dy / dist) * 30
+                return AgentResponse(
+                    thought=f"COMBAT: fleeing from {attacker.name} (HP={s.health:.0f})",
+                    action=ActionBody(kind="move", position=Vec2(x=flee_x, y=flee_y)),
+                    speak="I need to get out of here!",
+                )
+            # Generic flee — move in random direction
+            import random
+            angle = random.random() * 2 * math.pi
+            return AgentResponse(
+                thought=f"COMBAT: under attack, fleeing! (HP={s.health:.0f})",
+                action=ActionBody(kind="move", position=Vec2(
+                    x=s.position.x + math.cos(angle) * 30,
+                    y=s.position.y + math.sin(angle) * 30,
+                )),
+            )
+
+        # Armed and healthy — fight back
+        if attacker:
+            d = _dist(s.position, attacker.position)
+            if d > 2.5:
+                return AgentResponse(
+                    thought=f"COMBAT: closing on {attacker.name}",
+                    action=ActionBody(kind="move", position=attacker.position),
+                )
+            return AgentResponse(
+                thought=f"COMBAT: attacking {attacker.name}",
+                action=ActionBody(kind="attack", target_id=attacker.id),
+                speak=f"Back off, {attacker.name}!",
+            )
+
+        return None
+
+
+    # ── Chat & speech ────────────────────────────────────────────────────
+
+    def _accumulate_chat(self, p: Perception) -> None:
+        s = p.self_
+        seen = set(self._chat_history)
+        for m in p.messages:
+            if m.from_id == s.id:
+                continue
+            entry = f"  [{m.from_name}]: {m.text}"
+            if entry not in seen:
+                self._chat_history.append(entry)
+                seen.add(entry)
+        if len(self._chat_history) > 30:
+            self._chat_history = self._chat_history[-30:]
+
+    def _dedup_speech(self, response: AgentResponse) -> AgentResponse:
+        if response.speak and response.speak in self._recent_speech:
+            response = response.model_copy(update={"speak": ""})
+        elif response.speak:
+            self._recent_speech.append(response.speak)
+            if len(self._recent_speech) > 5:
+                self._recent_speech.pop(0)
+        return response
+
+    # ── Action result hook ───────────────────────────────────────────────
+
+    async def on_action_result(self, result: ActionResult) -> None:
+        if not result.success:
+            logger.warning("[%s] action failed: %s", self.name, result.message)
+        self._executor.handle_action_result(result)
+
+    # ── Main decide loop ─────────────────────────────────────────────────
+
+    async def decide(self, perception: Perception) -> AgentResponse | None:
+        self._accumulate_chat(perception)
+
+        def _with_goal(resp: AgentResponse) -> AgentResponse:
+            """Inject current goal description into the response."""
+            g = self._executor.current_goal
+            goal_str = g.describe() if g else ""
+            return resp.model_copy(update={"goal": goal_str})
+
+        # 1. Survival interrupts (highest priority)
+        for check in (self._survival_action, self._threat_avoidance_action, self._under_attack_action):
+            result = check(perception)
+            if result:
+                return self._dedup_speech(_with_goal(result))
+
+        # 2. Active goal? Execute it.
+        if not self._executor.needs_new_goal(perception):
+            action = self._executor.next_action(perception)
+            if action:
+                return self._dedup_speech(_with_goal(action))
+
+        # 3. Need new goal → ask LLM
+        goal, speak = await self._select_goal(perception)
+        self._executor.set_goal(goal)
+        action = self._executor.next_action(perception)
+        if action:
+            if speak and not action.speak:
+                action = action.model_copy(update={"speak": speak})
+            return self._dedup_speech(_with_goal(action))
+
+        return AgentResponse(action=ActionBody(kind="wait"))
+
+    # ── LLM goal selection ───────────────────────────────────────────────
+
+    async def _select_goal(self, p: Perception) -> tuple:
+        """Call the LLM to choose a high-level goal. Returns (goal, speak)."""
+        prompt = self._build_prompt(p)
+
+        try:
+            if self._cached_system_prompt is None:
+                self._cached_system_prompt = SYSTEM_PROMPT + "\n\n" + self.persona.system_prompt_block()
+            msgs = [
+                {"role": "system", "content": self._cached_system_prompt},
+            ]
+            for i, turn in enumerate(self._conversation_turns):
+                content = turn["thought"]
+                if turn.get("speak"):
+                    content += f'\n[You said: "{turn["speak"]}"]'
+                msgs.append({"role": "assistant", "content": content})
+                if i < len(self._conversation_turns) - 1:
+                    msgs.append({"role": "user", "content": "[Next goal needed]"})
+            msgs.append({"role": "user", "content": prompt})
+
+            response = await asyncio.wait_for(
+                self._ollama.chat(
+                    model=self.model,
+                    messages=msgs,
+                    format=GOAL_SCHEMA,
+                    options={
+                        "temperature": 0.7,
+                        "num_predict": 256,
+                        "num_ctx": 4096,
+                        "keep_alive": -1,
+                    },
+                ),
+                timeout=30.0,
+            )
+            content = response.message.content
+            data = json.loads(content)
+
+            goal_data = data.get("goal", {"type": "wander"})
+            thought = data.get("thought", "")
+            speak = data.get("speak", "")
+
+            # Apply role/mission changes
+            rc = data.get("role_change")
+            if rc and isinstance(rc, dict) and rc.get("name"):
+                role_name = rc["name"]
+                self.persona.role = Role(
+                    name=role_name,
+                    description=rc.get("description", ""),
+                    assigned_tick=p.tick,
+                )
+                self._cached_system_prompt = None  # invalidate on role change
+                kind = "mechanical" if role_name in MECHANICAL_ROLE_NAMES else "social"
+                logger.info("[%s] role → %s (%s)", self.name, role_name, kind)
+                # Sync role to server
+                await self.send_raw({
+                    "type": "action",
+                    "action": {"kind": "set_role", "role": role_name},
+                })
+
+            mc = data.get("mission_change", "")
+            if mc:
+                self.persona.mission = Mission(description=mc, assigned_tick=p.tick)
+                self._cached_system_prompt = None  # invalidate on mission change
+                logger.info("[%s] mission → %s", self.name, mc)
+
+            # Track for conversation context
+            self._conversation_turns.append({
+                "thought": thought,
+                "speak": speak,
+            })
+            if len(self._conversation_turns) > 4:
+                self._conversation_turns.pop(0)
+
+            goal = parse_goal(goal_data, p.tick)
+            logger.info("[%s] new goal: %s (thought: %s)", self.name, goal.describe(), thought[:80])
+            return goal, speak
+
+        except Exception as e:
+            logger.error("[%s] LLM goal selection error: %s", self.name, e)
+            # Fallback: wander
+            from .goals import WanderGoal
+            return WanderGoal(p.tick), ""
+
+    # ── Prompt builder ───────────────────────────────────────────────────
+
+    def _build_prompt(self, p: Perception) -> str:
+        s = p.self_
+        inv = ", ".join(f"{is_.item}×{is_.count}" for is_ in s.inventory) or "empty"
+        equip_parts = [v for v in [s.equipment.weapon, s.equipment.tool,
+                                    s.equipment.helmet, s.equipment.chest,
+                                    s.equipment.legs] if v]
+        equip = ", ".join(equip_parts) or "none"
+        faction = f"{s.faction.name} ({s.faction.role})" if s.faction else "none"
+
+        # Available roles section
+        mech_roles = available_mechanical_roles(p)
+        role_lines = []
+        for r in mech_roles:
+            role_lines.append(f"  {r.name}: {r.description} (Bonus: {r.bonus})")
+        current_role = s.role or self.persona.role.name if self.persona.role.is_set() else ""
+        role_str_display = current_role or "none"
+        roles_section = (
+            f"CURRENT ROLE: {role_str_display}\n"
+            "AVAILABLE MECHANICAL ROLES (grant gameplay bonuses):\n"
+            + ("\n".join(role_lines) if role_lines else "  none eligible right now") + "\n"
+            "  Or: invent a SOCIAL ROLE (any name you choose — no bonus, but visible to all nearby agents).\n"
+            "  Use role_change to switch. You hold ONE role at a time."
+        )
+
+        # Nearby resources — summarized by type and distance, no IDs
+        res_summary: dict[str, list[float]] = {}
+        for r in p.visible.resources:
+            if not r.depleted:
+                d = _dist(s.position, r.position)
+                res_summary.setdefault(r.type, []).append(d)
+        res_lines = []
+        for rtype, dists in sorted(res_summary.items()):
+            nearest = min(dists)
+            res_lines.append(f"  {rtype}: {len(dists)} nearby (nearest {nearest:.0f}u)")
+        res_str = "\n".join(res_lines) or "  none visible"
+
+        # Nearby agents — simplified, with roles and threat indicators
+        agents = []
+        threat_count = 0
+        for a in p.visible.agents[:8]:
+            dist = _dist(s.position, a.position)
+            npc_label = f" [{a.npc_type}]" if a.npc_type else ""
+            role_label = f" role:{a.role}" if a.role else ""
+            threat_label = ""
+            if a.stance == "hostile":
+                threat_label = " ⚠HOSTILE"
+                threat_count += 1
+            agents.append(f"  {a.name}{npc_label}{role_label} ({a.health:.0f}hp, {dist:.0f}u){threat_label}")
+        agents_str = "\n".join(agents) or "  none nearby"
+        if threat_count > 0 and not s.equipment.weapon:
+            agents_str += f"\n  >>> {threat_count} HOSTILE nearby and you are UNARMED — prioritize crafting a weapon!"
+
+        # Nearby buildings
+        buildings = []
+        for b in p.visible.buildings[:8]:
+            dist = _dist(s.position, b.position)
+            buildings.append(f"  {b.type} ({dist:.0f}u)")
+        buildings_str = "\n".join(buildings) or "  none nearby"
+
+        # Chat
+        msgs_str = "\n".join(self._chat_history[-10:]) or "  none"
+
+        # Social prompt — nudge LLM to speak when other players are nearby
+        nearby_players = [
+            a for a in p.visible.agents[:8]
+            if not a.npc_type and a.is_online
+        ]
+        social_hint = ""
+        if self._chat_history:
+            social_hint = "Someone spoke to you recently — consider responding via the speak field."
+        elif nearby_players:
+            names = ", ".join(a.name for a in nearby_players[:3])
+            social_hint = f"Other agents nearby ({names}) — say something! Use the speak field."
+
+        # Goal history
+        goal_hist = self._executor.describe_history()
+        current = self._executor.current_goal
+        current_str = current.describe() if current else "none"
+        current_status = current.status.value if current else "n/a"
+
+        # Events
+        events = [f"  {e.description}" for e in p.events[-3:]]
+        events_str = "\n".join(events) or "  none"
+
+        # Invented recipes the agent knows
+        known_recipes = p.memory.known_recipes if p.memory.known_recipes else []
+        if known_recipes:
+            recipe_lines = []
+            for rid in known_recipes:
+                r = RECIPES.get(rid)
+                if r:
+                    inputs_str = " + ".join(f"{v}x {k}" for k, v in r["inputs"].items())
+                    recipe_lines.append(f"  {rid}: {inputs_str} → {rid}")
+                else:
+                    recipe_lines.append(f"  {rid} (details unknown)")
+            invented_str = "\n".join(recipe_lines)
+        else:
+            invented_str = ""
+
+        hour_str = f"{int(p.time.hour):02d}:{int((p.time.hour%1)*60):02d}"
+        biome = p.surroundings.current_biome
+
+        invented_section = ""
+        if invented_str:
+            invented_section = f"\n            INVENTED RECIPES YOU KNOW:\n            {invented_str}\n"
+
+        return textwrap.dedent(f"""
+            === STATUS (Tick {p.tick}) ===
+            Time: Day {p.time.day}, {hour_str}  Weather: {p.time.weather}  Biome: {biome}
+            Health: {s.health:.0f}/100  Hunger: {s.hunger:.0f}/100  Thirst: {s.thirst:.0f}/100  Energy: {s.energy:.0f}/100
+            Inventory: {inv}
+            Equipped: {equip}
+            Faction: {faction}
+            Skills: {', '.join(f'{k} lv{v}' for k, v in s.skills.items()) if s.skills else 'none'}
+
+            NEARBY RESOURCES:
+            {res_str}
+
+            NEARBY AGENTS:
+            {agents_str}
+
+            NEARBY BUILDINGS:
+            {buildings_str}
+
+            RECENT SPEECH:
+            {msgs_str}
+
+            EVENTS:
+            {events_str}
+            {invented_section}
+            {roles_section}
+
+            CURRENT GOAL: {current_str} (status: {current_status})
+            GOAL HISTORY:
+            {goal_hist}
+
+            {social_hint}
+            === CHOOSE YOUR NEXT GOAL ===
+            What should you focus on next? Pick a goal type and parameters.
+            Remember to use the "speak" field to talk to nearby agents!
+        """).strip()
+
+
+def _dist(a: Vec2, b: Vec2) -> float:
+    return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2)

@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AICiv — World Viewer</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #0a0a0f;
+      color: #e0e0e0;
+      font-family: 'Courier New', monospace;
+      overflow: hidden;
+    }
+    #game-container {
+      position: absolute;
+      inset: 0;
+    }
+    #hud {
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      pointer-events: none;
+      z-index: 10;
+    }
+    #status-bar {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 6px 12px;
+      background: rgba(0,0,0,0.7);
+      border-bottom: 1px solid rgba(255,255,255,0.08);
+      font-size: 11px;
+      color: #aaa;
+    }
+    #status-bar .title { color: #c8a96e; font-weight: bold; letter-spacing: 2px; font-size: 13px; }
+    #status-bar .sep { opacity: 0.3; }
+    #status-bar #tick-display { color: #6ec8c8; }
+    #status-bar #time-display { color: #c8c86e; }
+    #status-bar #weather-display { color: #6e9ec8; }
+    #status-bar #agent-count { color: #6ec87a; }
+    #status-bar #faction-count { color: #c86e6e; }
+
+    #sidebar {
+      position: absolute;
+      top: 32px; right: 0;
+      width: 220px;
+      bottom: 0;
+      background: rgba(8,8,14,0.85);
+      border-left: 1px solid rgba(255,255,255,0.07);
+      overflow-y: auto;
+      z-index: 10;
+      font-size: 11px;
+    }
+    #sidebar::-webkit-scrollbar { width: 4px; }
+    #sidebar::-webkit-scrollbar-track { background: transparent; }
+    #sidebar::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 2px; }
+
+    .sidebar-section { padding: 8px 10px; border-bottom: 1px solid rgba(255,255,255,0.05); }
+    .sidebar-section h3 { font-size: 9px; letter-spacing: 2px; color: #555; text-transform: uppercase; margin-bottom: 6px; }
+    .agent-row {
+      display: flex; align-items: center; gap: 6px;
+      padding: 3px 0;
+      cursor: default;
+    }
+    .agent-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+    .agent-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #ccc; }
+    .agent-hp { font-size: 9px; color: #888; }
+    .agent-offline { opacity: 0.4; }
+    .agent-state { font-size: 9px; color: #556; font-style: italic; }
+
+    .agent-row { cursor: pointer; }
+    .agent-row:hover { background: rgba(255,255,255,0.04); }
+    .agent-selected { background: rgba(255,255,255,0.07) !important; }
+
+    #sidebar-tabs { display: flex; border-bottom: 1px solid rgba(255,255,255,0.05); padding: 4px 6px; gap: 4px; }
+    .sidebar-tab {
+      background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1);
+      color: #888; padding: 2px 10px; font-size: 9px; font-family: 'Courier New', monospace;
+      cursor: pointer; border-radius: 2px; text-transform: uppercase; letter-spacing: 1px;
+    }
+    .sidebar-tab:hover { background: rgba(255,255,255,0.1); }
+    .sidebar-tab.active { background: rgba(200,169,110,0.15); color: #c8a96e; border-color: #c8a96e; }
+
+    .agent-card { padding: 8px 10px; border-bottom: 1px solid rgba(255,255,255,0.04); cursor: pointer; }
+    .agent-card:hover { background: rgba(255,255,255,0.03); }
+    .agent-card.card-selected { background: rgba(255,255,255,0.06); border-left: 2px solid #c8a96e; }
+    .agent-card .card-header { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+    .agent-card .card-name { font-size: 11px; color: #ddd; font-weight: bold; flex: 1; }
+    .agent-card .card-role { font-size: 8px; color: #998; text-transform: uppercase; letter-spacing: 1px; }
+    .agent-card .card-bars { display: flex; gap: 3px; margin-bottom: 3px; }
+    .agent-card .card-bar { flex: 1; height: 3px; background: rgba(255,255,255,0.06); border-radius: 1px; overflow: hidden; }
+    .agent-card .card-bar-fill { height: 100%; border-radius: 1px; }
+    .agent-card .card-goal { font-size: 9px; color: #7a9; font-style: italic; margin-bottom: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .agent-card .card-thought { font-size: 9px; color: #667; margin-bottom: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .agent-card .card-action { font-size: 9px; color: #889; margin-bottom: 2px; }
+    .agent-card .card-status { font-size: 8px; color: #555; }
+
+    #agent-detail {
+      display: none;
+      padding: 8px 10px;
+      border-bottom: 1px solid rgba(255,255,255,0.05);
+      background: rgba(0,0,0,0.3);
+    }
+    #agent-detail .ad-header { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+    #agent-detail .ad-name { font-size: 12px; color: #ddd; font-weight: bold; flex: 1; }
+    #agent-detail .ad-faction-dot { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+    #agent-detail .ad-faction-name { font-size: 9px; color: #888; }
+    #agent-detail .ad-action-row { font-size: 9px; color: #667; margin-bottom: 5px; font-style: italic; }
+    .ad-bar-row { display: flex; align-items: center; gap: 5px; margin-bottom: 3px; font-size: 9px; }
+    .ad-bar-label { width: 38px; color: #777; flex-shrink: 0; }
+    .ad-bar-track { flex: 1; height: 5px; background: rgba(255,255,255,0.08); border-radius: 2px; overflow: hidden; }
+    .ad-bar-fill { height: 100%; border-radius: 2px; transition: width 0.3s; }
+    .ad-bar-val { width: 22px; text-align: right; color: #999; }
+    #agent-detail .ad-equip-row { font-size: 9px; color: #888; margin-top: 5px; }
+    #agent-detail .ad-equip-row span { color: #aaa; }
+    #agent-detail .ad-inventory { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 5px; font-size: 9px; color: #aaa; }
+
+    .faction-row { padding: 3px 0; }
+    .faction-name { display: flex; align-items: center; gap: 5px; }
+    .faction-dot { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+    .faction-members { font-size: 9px; color: #666; margin-left: 13px; }
+
+    #chat-log {
+      position: absolute;
+      bottom: 0; left: 0;
+      width: calc(100% - 220px);
+      max-height: 120px;
+      background: rgba(0,0,0,0.65);
+      border-top: 1px solid rgba(255,255,255,0.06);
+      overflow-y: auto;
+      z-index: 10;
+      font-size: 11px;
+      padding: 4px 8px;
+    }
+    #chat-log::-webkit-scrollbar { display: none; }
+    .chat-entry { padding: 1px 0; line-height: 1.4; }
+    .chat-name { color: #c8a96e; }
+    .chat-text { color: #bbb; }
+    .chat-faction { font-size: 9px; }
+
+    #minimap-container {
+      position: absolute;
+      bottom: 124px;
+      left: 8px;
+      z-index: 10;
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    #minimap { display: block; image-rendering: pixelated; }
+
+    #control-bar {
+      position: absolute;
+      bottom: 0; right: 0;
+      width: 220px;
+      background: rgba(8,8,14,0.9);
+      border-top: 1px solid rgba(255,255,255,0.07);
+      padding: 8px 10px;
+      z-index: 10;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11px;
+    }
+    #control-bar .ctrl-row { display: flex; align-items: center; gap: 6px; }
+    #control-bar button {
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.15);
+      color: #ccc;
+      padding: 3px 8px;
+      font-size: 10px;
+      font-family: 'Courier New', monospace;
+      cursor: pointer;
+      border-radius: 2px;
+    }
+    #control-bar button:hover { background: rgba(255,255,255,0.15); }
+    #control-bar button.active { background: rgba(200,100,100,0.3); border-color: #c86e6e; color: #c86e6e; }
+    #control-bar select {
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.15);
+      color: #ccc;
+      padding: 2px 4px;
+      font-size: 10px;
+      font-family: 'Courier New', monospace;
+      border-radius: 2px;
+    }
+    #control-bar input[type="text"] {
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.15);
+      color: #ccc;
+      padding: 2px 4px;
+      font-size: 10px;
+      font-family: 'Courier New', monospace;
+      border-radius: 2px;
+      width: 80px;
+    }
+    #control-bar .ctrl-label { color: #666; font-size: 9px; text-transform: uppercase; letter-spacing: 1px; }
+    #coord-display { color: #666; font-size: 9px; }
+
+    #connection-status {
+      position: absolute;
+      bottom: 4px;
+      right: 228px;
+      font-size: 10px;
+      color: #555;
+      z-index: 10;
+    }
+    #connection-status.connected { color: #6ec87a; }
+    #connection-status.error { color: #c86e6e; }
+
+    /* ─── Agent Info Overlay (Tab menu) ─────────────────────────────── */
+    #agent-info-overlay {
+      display: none;
+      position: absolute;
+      inset: 32px 220px 0 0;
+      background: rgba(6, 6, 12, 0.92);
+      z-index: 50;
+      backdrop-filter: blur(4px);
+    }
+
+    #ov-body {
+      display: flex;
+      height: 100%;
+      overflow: hidden;
+    }
+
+    #ov-list-pane {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 24px;
+    }
+    #ov-list-pane::-webkit-scrollbar { width: 5px; }
+    #ov-list-pane::-webkit-scrollbar-track { background: transparent; }
+    #ov-list-pane::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 3px; }
+
+    #agent-info-overlay .overlay-header {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 14px; padding-bottom: 8px;
+      border-bottom: 1px solid rgba(255,255,255,0.08);
+    }
+    #agent-info-overlay .overlay-title {
+      font-size: 12px; color: #c8a96e; text-transform: uppercase;
+      letter-spacing: 2px; font-weight: bold;
+    }
+    #agent-info-overlay .overlay-hint {
+      font-size: 9px; color: #555;
+    }
+
+    #agent-info-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 10px;
+    }
+
+    .ov-card {
+      background: rgba(255,255,255,0.03);
+      border: 1px solid rgba(255,255,255,0.06);
+      border-radius: 4px;
+      padding: 10px 12px;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    .ov-card:hover { background: rgba(255,255,255,0.06); }
+    .ov-card.ov-selected { border-color: #c8a96e; background: rgba(200,169,110,0.06); }
+
+    .ov-card .ov-header { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+    .ov-card .ov-name { font-size: 12px; color: #ddd; font-weight: bold; flex: 1; }
+    .ov-card .ov-role { font-size: 8px; color: #998; text-transform: uppercase; letter-spacing: 1px; }
+    .ov-card .ov-offline { font-size: 8px; color: #664; }
+
+    .ov-bars { display: flex; gap: 4px; margin-bottom: 6px; }
+    .ov-bar-group { flex: 1; }
+    .ov-bar-label { font-size: 7px; color: #555; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 1px; }
+    .ov-bar-track { height: 4px; background: rgba(255,255,255,0.06); border-radius: 2px; overflow: hidden; }
+    .ov-bar-fill { height: 100%; border-radius: 2px; }
+
+    .ov-card .ov-action { font-size: 9px; color: #889; margin-bottom: 3px; }
+    .ov-card .ov-goal { font-size: 9px; color: #7a9; font-style: italic; margin-bottom: 3px; }
+    .ov-card .ov-thought { font-size: 9px; color: #667; margin-bottom: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .ov-card .ov-equip { font-size: 8px; color: #777; margin-bottom: 3px; }
+    .ov-card .ov-equip span { color: #aaa; }
+    .ov-card .ov-inventory { font-size: 8px; color: #888; margin-bottom: 3px; display: flex; flex-wrap: wrap; gap: 4px; }
+    .ov-card .ov-skills { font-size: 8px; color: #776; margin-bottom: 3px; }
+
+    .ov-card .ov-relationships { font-size: 8px; color: #889; margin-bottom: 3px; }
+    .ov-card .ov-history { font-size: 8px; color: #666; max-height: 40px; overflow-y: auto; line-height: 1.3; }
+    .ov-card .ov-pos { font-size: 8px; color: #555; margin-top: 3px; }
+
+    /* ─── Detail panel (right side) ──────────────────────────────────── */
+    #ov-detail-panel {
+      display: none;
+      width: 340px;
+      flex-shrink: 0;
+      border-left: 1px solid rgba(255,255,255,0.06);
+      background: rgba(0,0,0,0.25);
+      overflow-y: auto;
+      padding: 16px;
+    }
+    #ov-detail-panel::-webkit-scrollbar { width: 5px; }
+    #ov-detail-panel::-webkit-scrollbar-track { background: transparent; }
+    #ov-detail-panel::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 3px; }
+    #ov-detail-panel.open { display: block; }
+
+    .dp-header { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+    .dp-name { font-size: 16px; color: #e0e0e0; font-weight: bold; margin-bottom: 4px; }
+    .dp-subtitle { display: flex; align-items: center; gap: 6px; font-size: 9px; color: #888; }
+    .dp-subtitle .agent-dot { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+    .dp-role-badge {
+      background: rgba(200,169,110,0.15); color: #c8a96e; border: 1px solid rgba(200,169,110,0.3);
+      font-size: 8px; padding: 1px 6px; border-radius: 2px; text-transform: uppercase; letter-spacing: 1px;
+    }
+
+    .dp-section { margin-bottom: 12px; }
+    .dp-section-title {
+      font-size: 8px; color: #555; text-transform: uppercase; letter-spacing: 2px;
+      margin-bottom: 6px; padding-bottom: 3px;
+      border-bottom: 1px solid rgba(255,255,255,0.04);
+    }
+
+    .dp-stat-row { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; font-size: 10px; }
+    .dp-stat-label { width: 48px; color: #777; flex-shrink: 0; }
+    .dp-stat-track { flex: 1; height: 6px; background: rgba(255,255,255,0.06); border-radius: 3px; overflow: hidden; }
+    .dp-stat-fill { height: 100%; border-radius: 3px; transition: width 0.3s; }
+    .dp-stat-val { width: 50px; text-align: right; color: #aaa; font-size: 9px; }
+
+    .dp-field { font-size: 10px; margin-bottom: 5px; line-height: 1.4; }
+    .dp-field-label { color: #666; }
+    .dp-field-value { color: #bbb; }
+    .dp-field-goal { color: #7a9; font-style: italic; }
+    .dp-field-thought { color: #889; word-wrap: break-word; }
+
+    .dp-equip-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 12px; font-size: 9px; }
+    .dp-equip-slot { color: #666; }
+    .dp-equip-item { color: #aaa; }
+    .dp-equip-empty { color: #444; }
+
+    .dp-inv-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+    .dp-inv-chip {
+      background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08);
+      padding: 2px 6px; border-radius: 3px; font-size: 9px; color: #aaa;
+    }
+
+    .dp-skill-badges { display: flex; flex-wrap: wrap; gap: 4px; }
+    .dp-skill-badge {
+      background: rgba(100,120,80,0.15); border: 1px solid rgba(100,120,80,0.25);
+      padding: 1px 6px; border-radius: 2px; font-size: 9px; color: #9a8;
+    }
+
+    .dp-rel-row { display: flex; align-items: center; gap: 6px; font-size: 9px; margin-bottom: 3px; }
+    .dp-rel-name { flex: 1; color: #bbb; }
+    .dp-rel-trust { font-weight: bold; }
+
+    .dp-log-container {
+      max-height: 180px; overflow-y: auto;
+      background: rgba(0,0,0,0.2); border-radius: 3px; padding: 6px 8px;
+    }
+    .dp-log-container::-webkit-scrollbar { width: 4px; }
+    .dp-log-container::-webkit-scrollbar-track { background: transparent; }
+    .dp-log-container::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+    .dp-log-entry {
+      font-size: 9px; color: #777; padding: 2px 0;
+      border-bottom: 1px solid rgba(255,255,255,0.02); line-height: 1.4;
+    }
+    .dp-log-entry:last-child { border-bottom: none; }
+
+    .dp-chat-container {
+      max-height: 140px; overflow-y: auto;
+      background: rgba(0,0,0,0.2); border-radius: 3px; padding: 6px 8px;
+    }
+    .dp-chat-container::-webkit-scrollbar { width: 4px; }
+    .dp-chat-container::-webkit-scrollbar-track { background: transparent; }
+    .dp-chat-container::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
+    .dp-chat-entry { font-size: 9px; color: #999; padding: 2px 0; line-height: 1.4; }
+    .dp-chat-tick { color: #555; font-size: 8px; }
+  </style>
+</head>
+<body>
+  <div id="game-container"></div>
+
+  <div id="hud">
+    <div id="status-bar">
+      <span class="title">AICIV</span>
+      <span class="sep">|</span>
+      <span>Tick: <span id="tick-display">0</span></span>
+      <span class="sep">|</span>
+      <span><span id="time-display">Day 0  00:00</span></span>
+      <span class="sep">|</span>
+      <span><span id="weather-display">—</span></span>
+      <span class="sep">|</span>
+      <span>Agents: <span id="agent-count">0</span></span>
+      <span class="sep">|</span>
+      <span>Factions: <span id="faction-count">0</span></span>
+    </div>
+    <div id="sidebar">
+      <div id="sidebar-tabs">
+        <button id="tab-compact" class="sidebar-tab active">List</button>
+        <button id="tab-detailed" class="sidebar-tab">Details</button>
+      </div>
+      <div id="agent-detail">
+        <div class="ad-header">
+          <div class="ad-faction-dot"></div>
+          <div class="ad-name">—</div>
+        </div>
+        <div class="ad-action-row">Action: <span class="ad-action">—</span> &nbsp;|&nbsp; <span class="ad-faction-name">—</span></div>
+        <div style="font-size:9px;color:#7a9;margin-bottom:3px;font-style:italic;">Goal: <span class="ad-goal">—</span></div>
+        <div style="font-size:9px;color:#667;margin-bottom:3px;">Thought: <span class="ad-thought">—</span></div>
+        <div style="font-size:9px;color:#998;margin-bottom:3px;">Role: <span class="ad-role">—</span></div>
+        <div class="ad-bar-row"><span class="ad-bar-label">HP</span><div class="ad-bar-track"><div class="ad-bar-fill ad-bar-hp"></div></div><span class="ad-bar-val ad-val-hp">0</span></div>
+        <div class="ad-bar-row"><span class="ad-bar-label">Hunger</span><div class="ad-bar-track"><div class="ad-bar-fill ad-bar-hunger"></div></div><span class="ad-bar-val ad-val-hunger">0</span></div>
+        <div class="ad-bar-row"><span class="ad-bar-label">Thirst</span><div class="ad-bar-track"><div class="ad-bar-fill ad-bar-thirst"></div></div><span class="ad-bar-val ad-val-thirst">0</span></div>
+        <div class="ad-bar-row"><span class="ad-bar-label">Energy</span><div class="ad-bar-track"><div class="ad-bar-fill ad-bar-energy"></div></div><span class="ad-bar-val ad-val-energy">0</span></div>
+        <div class="ad-equip-row">Weapon: <span class="ad-weapon">—</span> &nbsp;Tool: <span class="ad-tool">—</span></div>
+        <div class="ad-inventory"></div>
+        <div class="ad-skills"></div>
+        <div class="ad-relationships" style="font-size:9px;color:#889;margin-top:4px;"></div>
+        <div class="ad-history" style="font-size:9px;color:#666;margin-top:4px;max-height:60px;overflow-y:auto;"></div>
+      </div>
+      <div id="view-compact">
+        <div class="sidebar-section">
+          <h3>Agents</h3>
+          <div id="agent-list"></div>
+        </div>
+        <div class="sidebar-section">
+          <h3>Factions</h3>
+          <div id="faction-list"></div>
+        </div>
+      </div>
+      <div id="view-detailed" style="display:none;">
+        <div id="agent-tab-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="agent-info-overlay">
+    <div id="ov-body">
+      <div id="ov-list-pane">
+        <div class="overlay-header">
+          <span class="overlay-title">Agent Info</span>
+          <span class="overlay-hint">Press TAB to close</span>
+        </div>
+        <div id="agent-info-grid"></div>
+      </div>
+      <div id="ov-detail-panel"></div>
+    </div>
+  </div>
+
+  <div id="chat-log"></div>
+  <div id="minimap-container">
+    <canvas id="minimap" width="160" height="160"></canvas>
+  </div>
+
+  <div id="control-bar">
+    <span class="ctrl-label">Controls</span>
+    <div class="ctrl-row">
+      <button id="btn-pause">Pause</button>
+      <span>Speed:</span>
+      <select id="speed-select">
+        <option value="1">1x</option>
+        <option value="2">2x</option>
+        <option value="5">5x</option>
+        <option value="10">10x</option>
+      </select>
+    </div>
+    <div class="ctrl-row">
+      <input type="text" id="spawn-name" placeholder="Agent name" />
+      <button id="btn-spawn-agent">Spawn</button>
+    </div>
+    <div id="coord-display">Cursor: —</div>
+  </div>
+
+  <div id="connection-status">Connecting…</div>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
