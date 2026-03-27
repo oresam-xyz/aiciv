@@ -33,6 +33,12 @@ type Hub struct {
 	// Queued commands from viewer connections
 	viewerCmds chan []byte
 
+	// Oracle (single instance; new connection replaces old)
+	oracle     *OracleConn
+	addOracle  chan *OracleConn
+	rmOracle   chan *OracleConn
+	oracleMsgs chan []byte
+
 	// Simulation state
 	paused   bool
 	speedMul int // 1, 2, 5, 10
@@ -60,6 +66,9 @@ func NewHub(world *game.World) *Hub {
 		rmViewer:   make(chan *ViewerConn, 32),
 		actions:    make(chan agentAction, 512),
 		viewerCmds: make(chan []byte, 64),
+		addOracle:  make(chan *OracleConn, 4),
+		rmOracle:   make(chan *OracleConn, 4),
+		oracleMsgs: make(chan []byte, 64),
 		speedMul:   1,
 		perceptionDirty:    make(map[string]bool),
 		lastPerceptionTick: make(map[string]int64),
@@ -108,6 +117,29 @@ func (h *Hub) Run() {
 		case cmd := <-h.viewerCmds:
 			h.processViewerCommand(cmd)
 
+		case oc := <-h.addOracle:
+			// Kick old oracle if one is connected
+			if h.oracle != nil {
+				h.oracle.mu.Lock()
+				if !h.oracle.closed {
+					h.oracle.closed = true
+					close(h.oracle.send)
+				}
+				h.oracle.mu.Unlock()
+			}
+			h.oracle = oc
+			log.Printf("[hub] oracle connected")
+			h.sendOracleSnapshot(oc)
+
+		case oc := <-h.rmOracle:
+			if h.oracle == oc {
+				h.oracle = nil
+				log.Printf("[hub] oracle disconnected")
+			}
+
+		case data := <-h.oracleMsgs:
+			h.processOracleMessage(data)
+
 		case <-ticker.C:
 			if !h.paused {
 				for i := 0; i < h.speedMul; i++ {
@@ -152,6 +184,22 @@ func (h *Hub) QueueViewerCommand(payload []byte) {
 	case h.viewerCmds <- payload:
 	default:
 		log.Printf("[hub] viewer command queue full, dropping")
+	}
+}
+
+func (h *Hub) AddOracle(oc *OracleConn) {
+	h.addOracle <- oc
+}
+
+func (h *Hub) RemoveOracle(oc *OracleConn) {
+	h.rmOracle <- oc
+}
+
+func (h *Hub) QueueOracleMessage(data []byte) {
+	select {
+	case h.oracleMsgs <- data:
+	default:
+		log.Printf("[hub] oracle message queue full, dropping")
 	}
 }
 
@@ -395,6 +443,14 @@ func (h *Hub) broadcastViewerDelta() {
 	if err != nil {
 		return
 	}
+	h.broadcastToViewers(data)
+	if h.oracle != nil {
+		h.oracle.Send(data)
+	}
+}
+
+// broadcastToViewers sends data to all connected viewers.
+func (h *Hub) broadcastToViewers(data []byte) {
 	h.mu.RLock()
 	viewers := make([]*ViewerConn, 0, len(h.viewers))
 	for vc := range h.viewers {
@@ -415,3 +471,62 @@ func (h *Hub) sendViewerSnapshot(vc *ViewerConn) {
 	vc.Send(data)
 }
 
+func (h *Hub) sendOracleSnapshot(oc *OracleConn) {
+	snap := h.world.BuildViewerSnapshot()
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+	oc.Send(data)
+}
+
+func (h *Hub) processOracleMessage(data []byte) {
+	var msg struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return
+	}
+	switch msg.Type {
+	case "oracle_commentary":
+		// Re-broadcast raw JSON to all viewers as-is.
+		h.broadcastToViewers(data)
+	case "oracle_command":
+		h.processOracleCommand(data)
+	}
+}
+
+func (h *Hub) processOracleCommand(data []byte) {
+	var cmd struct {
+		Command string  `json:"command"`
+		AgentID string  `json:"agent_id,omitempty"`
+		ItemID  string  `json:"item_id,omitempty"`
+		Count   int     `json:"count,omitempty"`
+		X       float64 `json:"x,omitempty"`
+		Y       float64 `json:"y,omitempty"`
+		Weather string  `json:"weather,omitempty"`
+		Message string  `json:"message,omitempty"`
+	}
+	if err := json.Unmarshal(data, &cmd); err != nil {
+		return
+	}
+	switch cmd.Command {
+	case "set_weather":
+		h.world.SetWeatherOverride(cmd.Weather)
+		log.Printf("[hub] oracle set weather: %s", cmd.Weather)
+	case "grant_item":
+		h.world.GrantItem(cmd.AgentID, cmd.ItemID, cmd.Count)
+		log.Printf("[hub] oracle granted %dx %s to %s", cmd.Count, cmd.ItemID, cmd.AgentID)
+	case "teleport_agent":
+		h.world.TeleportAgent(cmd.AgentID, game.Vec2{X: cmd.X, Y: cmd.Y})
+		log.Printf("[hub] oracle teleported %s to (%.0f,%.0f)", cmd.AgentID, cmd.X, cmd.Y)
+	case "send_message_to_agent":
+		h.world.SendMessageToAgent(cmd.AgentID, cmd.Message)
+		log.Printf("[hub] oracle sent message to %s", cmd.AgentID)
+	// Also support viewer-compatible commands so the oracle can pause/spawn/etc.
+	case "pause", "resume", "speed", "spawn_agent", "spawn_npc":
+		h.processViewerCommand(data)
+	default:
+		log.Printf("[hub] unknown oracle command: %s", cmd.Command)
+	}
+}

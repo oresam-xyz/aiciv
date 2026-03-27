@@ -146,3 +146,13 @@ type ViewerEvent struct {
 	Tick        int64  `json:"tick"`
 	Position    *Vec2  `json:"position,omitempty"`
 }
+
+// OracleCommentary is sent by the oracle and broadcast to all viewers.
+type OracleCommentary struct {
+	Type      string `json:"type"`            // "oracle_commentary"
+	Text      string `json:"text"`
+	EventType string `json:"event_type"`      // "major_event" | "periodic" | "intervention"
+	Dramatic  bool   `json:"dramatic"`
+	Audio     string `json:"audio,omitempty"` // base64 WAV, optional
+	Tick      int64  `json:"tick"`
+}

@@ -436,6 +436,80 @@
     .dp-chat-container::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 2px; }
     .dp-chat-entry { font-size: 9px; color: #999; padding: 2px 0; line-height: 1.4; }
     .dp-chat-tick { color: #555; font-size: 8px; }
+
+    /* ─── Oracle feed ──────────────────────────────────────────────── */
+    #oracle-feed {
+      position: absolute;
+      bottom: 90px;
+      right: 0;
+      width: 220px;
+      max-height: 160px;
+      background: rgba(0, 0, 0, 0.7);
+      border-top: 1px solid rgba(232, 200, 112, 0.2);
+      border-left: 1px solid rgba(232, 200, 112, 0.1);
+      overflow-y: auto;
+      z-index: 10;
+      font-size: 10px;
+      padding: 4px 6px;
+      pointer-events: none;
+    }
+    #oracle-feed::-webkit-scrollbar { display: none; }
+    .oracle-entry {
+      padding: 2px 0;
+      line-height: 1.4;
+      border-bottom: 1px solid rgba(232, 200, 112, 0.05);
+      color: #c8b870;
+      font-style: italic;
+    }
+    .oracle-entry-eyebrow {
+      font-size: 7px;
+      color: rgba(232, 200, 112, 0.4);
+      text-transform: uppercase;
+      letter-spacing: 2px;
+      display: block;
+      margin-bottom: 1px;
+    }
+
+    /* ─── Oracle proclamation overlay ─────────────────────────────── */
+    @keyframes oracle-enter {
+      from { opacity: 0; transform: scale(0.92) translateY(-8px); }
+      to   { opacity: 1; transform: scale(1)    translateY(0);    }
+    }
+    #oracle-proclamation {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      pointer-events: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(3px);
+    }
+    #oracle-proc-inner {
+      max-width: 640px;
+      padding: 32px 40px;
+      background: rgba(8, 6, 18, 0.92);
+      border: 1px solid rgba(232, 200, 112, 0.35);
+      border-radius: 4px;
+      text-align: center;
+      animation: oracle-enter 0.4s ease-out both;
+      box-shadow: 0 0 60px rgba(232, 200, 112, 0.08), inset 0 0 40px rgba(0,0,0,0.4);
+    }
+    #oracle-proc-eyebrow {
+      font-size: 9px;
+      color: rgba(232, 200, 112, 0.5);
+      letter-spacing: 4px;
+      text-transform: uppercase;
+      margin-bottom: 14px;
+    }
+    #oracle-proc-text {
+      font-size: 18px;
+      color: #e8c870;
+      font-style: italic;
+      line-height: 1.6;
+      text-shadow: 0 0 30px rgba(232, 200, 112, 0.3);
+    }
   </style>
 </head>
 <body>
@@ -539,6 +613,17 @@
   </div>
 
   <div id="connection-status">Connecting…</div>
+
+  <!-- Oracle commentary feed: scrolling corner feed above controls -->
+  <div id="oracle-feed"></div>
+
+  <!-- Oracle proclamation: dramatic fullscreen overlay for major events -->
+  <div id="oracle-proclamation" style="display:none">
+    <div id="oracle-proc-inner">
+      <div id="oracle-proc-eyebrow">THE ORACLE SPEAKS</div>
+      <div id="oracle-proc-text"></div>
+    </div>
+  </div>
 
   <script type="module" src="/src/main.ts"></script>
 </body>

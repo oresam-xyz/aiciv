@@ -58,6 +58,9 @@ type World struct {
 	InventedRecipes map[string]Recipe
 	ItemValues      map[string]float64
 
+	// Oracle override: if non-empty, overrides computed weather in WorldTime().
+	WeatherOverride string
+
 	gen     *Generator
 	idSeq   atomic.Int64
 	rng     *rand.Rand
@@ -362,6 +365,10 @@ func (w *World) WorldTime() (hour float64, day int, weather string) {
 	dayTick := w.Tick % TicksPerDay
 	hour = (float64(dayTick) / float64(TicksPerDay)) * DayNightHours
 	day = int(w.Tick / TicksPerDay)
+	if w.WeatherOverride != "" {
+		weather = w.WeatherOverride
+		return
+	}
 	// Simple weather cycle
 	weatherSeed := (day / 3) // changes every 3 days
 	switch weatherSeed % 4 {
@@ -447,6 +454,33 @@ func (w *World) Tick_() {
 	for _, agent := range w.Agents {
 		if agent.Speaking != "" && w.Tick-agent.SpeakTick > SpeechFadeTicks {
 			agent.Speaking = ""
+		}
+	}
+
+	// Update proximity relationships every 30 ticks (~3s)
+	if w.Tick%30 == 0 {
+		w.updateProximityRelationships()
+	}
+}
+
+// updateProximityRelationships slowly builds trust between online agents that are near
+// each other, so the relationship list populates without requiring combat or trade.
+// Called under w.mu.Lock().
+func (w *World) updateProximityRelationships() {
+	for _, a := range w.Agents {
+		if a.IsNPC() || !a.IsOnline {
+			continue
+		}
+		vis := a.EffectiveVisionRadius()
+		for _, otherID := range w.nearbyAgentIDs(a.Position) {
+			other := w.Agents[otherID]
+			if other == nil || other.ID == a.ID || other.IsNPC() {
+				continue
+			}
+			if a.DistanceTo(other.Position) <= vis {
+				// Small positive nudge for proximity; capped at 1.0 by UpdateRelationship
+				a.UpdateRelationship(other.ID, other.Name, 0.01, w.Tick)
+			}
 		}
 	}
 }
@@ -2320,4 +2354,50 @@ type PerceptionLocationMemory struct {
 type HistoryEntryInfo struct {
 	Tick        int64  `json:"tick"`
 	Description string `json:"description"`
+}
+
+// ─── Oracle god-command methods ────────────────────────────────────────────────
+
+// SetWeatherOverride overrides computed weather. Pass "" to resume the natural cycle.
+func (w *World) SetWeatherOverride(weather string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.WeatherOverride = weather
+}
+
+// GrantItem adds count of itemID to the agent's inventory.
+func (w *World) GrantItem(agentID, itemID string, count int) {
+	if count <= 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	a, ok := w.Agents[agentID]
+	if !ok {
+		return
+	}
+	a.Inventory[itemID] += count
+}
+
+// TeleportAgent moves an agent to a new position immediately.
+func (w *World) TeleportAgent(agentID string, pos Vec2) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	a, ok := w.Agents[agentID]
+	if !ok {
+		return
+	}
+	w.updateSpatialGrid(agentID, pos)
+	a.Position = pos
+	w.ensureChunksAround(pos, 3)
+}
+
+// SendMessageToAgent injects a server event message into the agent's message queue.
+func (w *World) SendMessageToAgent(agentID, text string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.Agents[agentID]; !ok {
+		return
+	}
+	w.appendAgentMsg(agentID, eventMsg(text))
 }

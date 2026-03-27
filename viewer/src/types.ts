@@ -110,3 +110,12 @@ export interface DeltaMsg {
   paused?: boolean;
   speed?: number;
 }
+
+export interface OracleCommentaryMsg {
+  type: 'oracle_commentary';
+  text: string;
+  event_type: 'major_event' | 'periodic' | 'intervention';
+  dramatic: boolean;
+  audio?: string; // base64 WAV
+  tick: number;
+}

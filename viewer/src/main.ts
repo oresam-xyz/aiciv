@@ -13,7 +13,7 @@ window.onunhandledrejection = (e) => {
 import Phaser from 'phaser';
 import { GameScene } from './scenes/GameScene';
 import { state } from './state';
-import type { SnapshotMsg, DeltaMsg, ChatMsg } from './types';
+import type { SnapshotMsg, DeltaMsg, ChatMsg, OracleCommentaryMsg } from './types';
 
 // ─── World state ──────────────────────────────────────────────────────────────
 
@@ -89,7 +89,13 @@ let agentOverlayOpen = false;
 let overlaySelectedId = '';
 let overlayTab: 'agents' | 'factions' = 'agents';
 
-function handleMessage(msg: SnapshotMsg | DeltaMsg) {
+function handleMessage(msg: SnapshotMsg | DeltaMsg | OracleCommentaryMsg) {
+  if (msg.type === 'oracle_commentary') {
+    addOracleEntry(msg.text, msg.event_type);
+    if (msg.dramatic) showProclamation(msg.text);
+    if (msg.audio) playOracleAudio(msg.audio);
+    return;
+  }
   if (msg.type === 'snapshot') {
     state.applySnapshot(msg);
     // Render chat history from snapshot
@@ -836,6 +842,67 @@ function addChatMessage(msg: ChatMsg) {
 
 function escHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+// ─── Oracle commentary ────────────────────────────────────────────────────────
+
+const oracleFeedEl = document.getElementById('oracle-feed')!;
+const MAX_ORACLE_ENTRIES = 30;
+const oracleEntries: HTMLElement[] = [];
+
+function addOracleEntry(text: string, eventType: string) {
+  const div = document.createElement('div');
+  div.className = 'oracle-entry';
+  const eyebrow = eventType === 'major_event' ? 'Major Event' :
+                  eventType === 'intervention' ? 'Divine Intervention' : 'Oracle';
+  div.innerHTML = `<span class="oracle-entry-eyebrow">${escHtml(eyebrow)}</span>${escHtml(text)}`;
+  oracleFeedEl.appendChild(div);
+  oracleEntries.push(div);
+  if (oracleEntries.length > MAX_ORACLE_ENTRIES) {
+    const old = oracleEntries.shift()!;
+    old.remove();
+  }
+  oracleFeedEl.scrollTop = oracleFeedEl.scrollHeight;
+}
+
+let proclamationTimeout: ReturnType<typeof setTimeout> | null = null;
+
+function showProclamation(text: string) {
+  const overlay = document.getElementById('oracle-proclamation')!;
+  const textEl = document.getElementById('oracle-proc-text')!;
+  const inner = document.getElementById('oracle-proc-inner')!;
+
+  // Reset CSS animation so it replays
+  inner.style.animation = 'none';
+  // Force reflow
+  void inner.offsetHeight;
+  inner.style.animation = '';
+
+  textEl.textContent = text;
+  overlay.style.display = 'flex';
+
+  if (proclamationTimeout !== null) clearTimeout(proclamationTimeout);
+  proclamationTimeout = setTimeout(() => {
+    overlay.style.display = 'none';
+    proclamationTimeout = null;
+  }, 7000);
+}
+
+async function playOracleAudio(audioB64: string) {
+  try {
+    const binary = atob(audioB64);
+    const buf = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) buf[i] = binary.charCodeAt(i);
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    const audioCtx = new AudioCtx();
+    const decoded = await audioCtx.decodeAudioData(buf.buffer);
+    const src = audioCtx.createBufferSource();
+    src.buffer = decoded;
+    src.connect(audioCtx.destination);
+    src.start();
+  } catch (e) {
+    console.warn('[oracle] audio playback failed:', e);
+  }
 }
 
 // ─── Viewer controls ─────────────────────────────────────────────────────────

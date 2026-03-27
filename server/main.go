@@ -167,6 +167,17 @@ func main() {
 		go vc.Serve()
 	})
 
+	// Oracle WebSocket endpoint (single omniscient observer)
+	http.HandleFunc("/oracle", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			log.Printf("oracle upgrade error: %v", err)
+			return
+		}
+		oc := network.NewOracleConn(hub, conn)
+		go oc.Serve()
+	})
+
 	// Serve viewer static files
 	http.Handle("/", http.FileServer(http.Dir("../viewer/dist")))
 
