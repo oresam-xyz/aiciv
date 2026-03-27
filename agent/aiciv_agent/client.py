@@ -44,6 +44,7 @@ class AgentClient:
         self._conn: ClientConnection | None = None
         self._running = False
         self._last_perception: Perception | None = None
+        self._last_full_perception: Perception | None = None  # last perception with memory (Opt 3)
         self._perception_event = asyncio.Event()
 
     @property
@@ -79,6 +80,14 @@ class AgentClient:
     async def on_faction_invite(self, msg: dict) -> None:
         pass
 
+    async def on_action_complete(self, msg: dict) -> None:
+        """Called when the server confirms an action finished. Override to react."""
+        pass
+
+    async def _prepare_name(self) -> None:
+        """Called once before the first server connection. Override to generate name via LLM."""
+        pass
+
     async def run(self) -> None:
         self._running = True
         delay = 1.0
@@ -101,6 +110,7 @@ class AgentClient:
         self._running = False
 
     async def _connect_and_run(self) -> None:
+        await self._prepare_name()
         async with websockets.connect(
             self.server_url,
             ping_interval=20,
@@ -122,6 +132,7 @@ class AgentClient:
             welcome = json.loads(raw)
             self._agent_id = welcome.get("agent_id")
             self._last_perception = None
+            self._last_full_perception = None
             self.on_connect()
             logger.info("[%s] spawned as agent_id=%s at %s",
                         self.name, self._agent_id, welcome.get("position"))
@@ -176,10 +187,22 @@ class AgentClient:
 
         if msg_type == "perception":
             try:
-                self._last_perception = Perception.model_validate(msg)
+                perc = Perception.model_validate(msg)
+                # Opt 3: if memory is absent, merge from last full perception
+                if perc.memory is None and self._last_full_perception is not None:
+                    perc = perc.model_copy(update={"memory": self._last_full_perception.memory})
+                else:
+                    self._last_full_perception = perc
+                self._last_perception = perc
                 self._perception_event.set()
             except Exception as e:
                 logger.debug("[%s] perception parse error: %s", self.name, e)
+
+        elif msg_type == "action_complete":
+            # Server signals action finished — wake the decision loop immediately
+            # so the agent can pick its next action without waiting for the timer.
+            self._perception_event.set()
+            await self.on_action_complete(msg)
 
         elif msg_type == "action_result":
             try:
@@ -201,10 +224,17 @@ class AgentClient:
             logger.debug("[%s] event: %s", self.name, msg.get("text", ""))
 
     async def _decision_loop(self, conn: ClientConnection) -> None:
-        """Calls decide() at a fixed rate using the latest perception."""
+        """Calls decide() whenever a perception or action_complete event arrives."""
+        # Heartbeat timeout: if no event received in this many seconds, run anyway
+        # to prevent the agent from stalling when idle.
+        _heartbeat_timeout = 15.0
+
         while self._running:
-            # Wait for first perception
-            await self._perception_event.wait()
+            # Wait for a perception or action_complete, with heartbeat fallback
+            try:
+                await asyncio.wait_for(self._perception_event.wait(), timeout=_heartbeat_timeout)
+            except asyncio.TimeoutError:
+                pass  # heartbeat: proceed with last known perception
             self._perception_event.clear()
 
             perception = self._last_perception

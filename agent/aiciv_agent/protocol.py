@@ -170,7 +170,7 @@ class Perception(BaseModel):
     visible: VisibleArea
     messages: list[ChatMsg] = Field(default_factory=list)
     events: list[GameEvent] = Field(default_factory=list)
-    memory: AgentMemory
+    memory: Optional[AgentMemory] = None  # omitted on lite (non-memory-dirty) sends
 
     model_config = {"populate_by_name": True}
 

@@ -101,6 +101,10 @@ type Agent struct {
 	NPCLootTable map[string]int `json:"npc_loot_table,omitempty"`
 	NPCFleeFrom  string         `json:"-"`
 	NPCFleeTicks int            `json:"-"`
+
+	// MemoryVersion increments whenever agent memory changes; used to decide
+	// whether to include the full memory section in the perception payload.
+	MemoryVersion int `json:"-"`
 }
 
 type AgentEquipment struct {
@@ -402,6 +406,7 @@ func (a *Agent) AddHistoryEntry(tick int64, desc string) {
 	if len(a.Memory.History) > 50 {
 		a.Memory.History = a.Memory.History[len(a.Memory.History)-50:]
 	}
+	a.MemoryVersion++
 }
 
 // LearnRecipe adds a recipe to the agent's known recipes (no-op if already known).
@@ -412,6 +417,7 @@ func (a *Agent) LearnRecipe(recipeID string) {
 		}
 	}
 	a.Memory.KnownRecipes = append(a.Memory.KnownRecipes, recipeID)
+	a.MemoryVersion++
 }
 
 // UpdateRelationship adjusts trust with another agent
@@ -443,6 +449,7 @@ func (a *Agent) UpdateRelationship(otherID, otherName string, trustDelta float64
 		Trust:     trust,
 		LastSeen:  tick,
 	})
+	a.MemoryVersion++
 }
 
 // RememberLocation stores or updates a location in memory
@@ -460,6 +467,7 @@ func (a *Agent) RememberLocation(label string, pos Vec2, locType string, tick in
 		Type:     locType,
 		LastSeen: tick,
 	})
+	a.MemoryVersion++
 }
 
 // IsAlive returns true if agent has health > 0

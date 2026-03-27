@@ -4,7 +4,6 @@ import (
 	"aiciv/server/game"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"log"
 	"sync"
 	"time"
@@ -37,6 +36,12 @@ type Hub struct {
 	// Simulation state
 	paused   bool
 	speedMul int // 1, 2, 5, 10
+
+	// Per-agent perception dirty tracking (Opts 1+2+3)
+	perceptionDirty   map[string]bool  // agentID → needs fresh perception sent
+	lastPerceptionTick map[string]int64 // agentID → tick when perception last sent
+	lastMemoryVersion  map[string]int   // agentID → memory version at last full send
+	lastMemoryTick     map[string]int64 // agentID → tick when memory last sent
 }
 
 type agentAction struct {
@@ -56,6 +61,10 @@ func NewHub(world *game.World) *Hub {
 		actions:    make(chan agentAction, 512),
 		viewerCmds: make(chan []byte, 64),
 		speedMul:   1,
+		perceptionDirty:    make(map[string]bool),
+		lastPerceptionTick: make(map[string]int64),
+		lastMemoryVersion:  make(map[string]int),
+		lastMemoryTick:     make(map[string]int64),
 	}
 }
 
@@ -272,8 +281,17 @@ type itemStackJSON struct {
 	Count int    `json:"count"`
 }
 
+// PerceptionHeartbeatEvery: force a full perception send every N ticks even if
+// nothing changed, so agents don't freeze when idle.
+const PerceptionHeartbeatEvery = 60
+
+// PerceptionMinGap: minimum ticks between consecutive perception sends per agent.
+const PerceptionMinGap = 3
+
 func (h *Hub) flushAgentMessages() {
-	// 1. Deliver notification messages (action results, events, trade offers)
+	// 1. Deliver notification messages (action results, events, trade offers).
+	//    Any agent that receives a message is marked dirty so it gets a fresh
+	//    perception on the next flush (Opt 1).
 	h.world.DrainAgentMessages(func(agentID string, msgs []interface{}) {
 		h.mu.RLock()
 		conn, ok := h.agents[agentID]
@@ -288,10 +306,23 @@ func (h *Hub) flushAgentMessages() {
 			}
 			conn.Send(data)
 		}
+		// Mark dirty: agent received a notification, so its next perception
+		// should be sent promptly.
+		h.perceptionDirty[agentID] = true
 	})
 
-	// 2. Send perception every 3 ticks, staggered across buckets so the load
-	//    is spread evenly instead of spiking for all agents at once.
+	// 2. Heartbeat: mark all connected agents dirty every N ticks so they
+	//    eventually get a perception even when nothing changed.
+	if h.world.Tick%PerceptionHeartbeatEvery == 0 {
+		h.mu.RLock()
+		for id := range h.agents {
+			h.perceptionDirty[id] = true
+		}
+		h.mu.RUnlock()
+	}
+
+	// 3. Send perception to agents whose dirty flag is set, subject to the
+	//    minimum gap rate-limit (Opt 1+3).
 	h.mu.RLock()
 	agentIDs := make([]string, 0, len(h.agents))
 	for id := range h.agents {
@@ -299,12 +330,22 @@ func (h *Hub) flushAgentMessages() {
 	}
 	h.mu.RUnlock()
 
-	bucket := h.world.Tick % 3
 	for _, id := range agentIDs {
-		if agentBucket(id) != bucket {
-			continue // only process this agent's assigned tick
+		if !h.perceptionDirty[id] {
+			continue
 		}
-		perc := h.world.BuildPerception(id)
+		if h.world.Tick-h.lastPerceptionTick[id] < PerceptionMinGap {
+			continue // rate-limit: wait for the gap
+		}
+
+		// Decide whether to include the full memory section (Opt 3).
+		// Always include when: first send, heartbeat tick, or memory changed.
+		curMemVer := h.world.AgentMemoryVersion(id)
+		includeMemory := h.lastPerceptionTick[id] == 0 ||
+			h.world.Tick-h.lastMemoryTick[id] >= PerceptionHeartbeatEvery ||
+			curMemVer != h.lastMemoryVersion[id]
+
+		perc := h.world.BuildPerception(id, includeMemory)
 		if perc == nil {
 			continue
 		}
@@ -312,24 +353,25 @@ func (h *Hub) flushAgentMessages() {
 		if err != nil {
 			continue
 		}
+
 		h.mu.RLock()
 		conn, ok := h.agents[id]
 		h.mu.RUnlock()
 		if ok {
 			conn.Send(data)
+			h.perceptionDirty[id] = false
+			h.lastPerceptionTick[id] = h.world.Tick
+			if includeMemory {
+				h.lastMemoryTick[id] = h.world.Tick
+				h.lastMemoryVersion[id] = curMemVer
+			}
 		}
 	}
 }
 
-// agentBucket returns a stable bucket (0, 1, or 2) for an agent ID using FNV hash.
-func agentBucket(id string) int64 {
-	h := fnv.New32a()
-	h.Write([]byte(id))
-	return int64(h.Sum32() % 3)
-}
-
 func (h *Hub) sendInitialPerception(conn *AgentConn) {
-	perc := h.world.BuildPerception(conn.agentID)
+	// Always include full memory on the initial perception send.
+	perc := h.world.BuildPerception(conn.agentID, true)
 	if perc == nil {
 		return
 	}
@@ -338,6 +380,11 @@ func (h *Hub) sendInitialPerception(conn *AgentConn) {
 		return
 	}
 	conn.Send(data)
+	// Record that we just sent a full perception so the dirty loop won't
+	// immediately resend it.
+	h.lastPerceptionTick[conn.agentID] = h.world.Tick
+	h.lastMemoryTick[conn.agentID] = h.world.Tick
+	h.lastMemoryVersion[conn.agentID] = h.world.AgentMemoryVersion(conn.agentID)
 }
 
 func (h *Hub) broadcastViewerDelta() {

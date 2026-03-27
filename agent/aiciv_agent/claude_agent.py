@@ -26,7 +26,7 @@ from .client import AgentClient
 from .protocol import (
     ActionBody, AgentResponse, ActionResult, Perception, Vec2, ItemStack
 )
-from .persona import Persona, Role, Mission, generate_persona
+from .persona import Persona, Role, Mission, generate_name, generate_persona
 from .roles import available_mechanical_roles, MECHANICAL_ROLE_NAMES
 from .goals import (
     GoalExecutor, GoalStatus, parse_goal,
@@ -103,6 +103,7 @@ class ClaudeAgent(AgentClient):
         model: str = "claude-haiku-4-5-20251001",
     ):
         self.persona = persona or generate_persona()
+        self._llm_name_needed = name is None
         resolved_name = name if name is not None else self.persona.name
         super().__init__(name=resolved_name, server_url=server_url, decision_interval=decision_interval)
         self.model = model
@@ -366,6 +367,46 @@ class ClaudeAgent(AgentClient):
             ),
         ))
 
+    # ── LLM name generation ───────────────────────────────────────────────
+
+    async def _prepare_name(self) -> None:
+        if not self._llm_name_needed:
+            return
+        self._llm_name_needed = False
+        traits = self.persona.traits.to_description()
+        prompt = (
+            f"You are naming a character in a fantasy civilization game. "
+            f"Their personality: {traits}. "
+            "Generate a single memorable fantasy name (1-3 syllables). "
+            'Respond with only JSON: {"name": "YourName"}'
+        )
+        try:
+            response = await asyncio.wait_for(
+                self._client.messages.create(
+                    model=self.model,
+                    max_tokens=32,
+                    messages=[{"role": "user", "content": prompt}],
+                ),
+                timeout=10.0,
+            )
+            text = response.content[0].text.strip()
+            # extract JSON even if wrapped in markdown
+            if "```" in text:
+                text = text.split("```")[1].lstrip("json").strip()
+            start = text.find("{")
+            if start >= 0:
+                text = text[start:]
+            name = json.loads(text).get("name", "").strip()
+            if name:
+                self.name = name
+                self.persona.name = name
+                logger.info("[name] Claude generated name: %s", name)
+                return
+        except Exception as e:
+            logger.warning("[name] Claude name generation failed (%s), using fallback", e)
+        self.name = generate_name()
+        self.persona.name = self.name
+
     # ── Claude goal selection ─────────────────────────────────────────────
 
     async def _select_goal(self, p: Perception) -> tuple:
@@ -390,7 +431,13 @@ class ClaudeAgent(AgentClient):
                     model=self.model,
                     max_tokens=512,
                     temperature=0.8,
-                    system=self._cached_system_prompt,
+                    # Opt 5: cache the static system prompt prefix so Anthropic
+                    # API can reuse the KV cache across calls for this agent.
+                    system=[{
+                        "type": "text",
+                        "text": self._cached_system_prompt,
+                        "cache_control": {"type": "ephemeral"},
+                    }],
                     messages=messages,
                 ),
                 timeout=15.0,

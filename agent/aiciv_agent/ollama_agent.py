@@ -28,7 +28,7 @@ from .client import AgentClient
 from .protocol import (
     ActionBody, AgentResponse, ActionResult, Perception, Vec2, ItemStack
 )
-from .persona import Persona, Role, Mission, generate_persona
+from .persona import Persona, Role, Mission, generate_name, generate_persona
 from .roles import available_mechanical_roles, MECHANICAL_ROLE_NAMES
 from .goals import (
     GoalExecutor, GoalStatus, parse_goal,
@@ -58,7 +58,8 @@ GOAL_SCHEMA = {
                     "enum": [
                         "gather", "explore", "craft", "build", "construct",
                         "hunt", "socialize", "rest", "wander", "go_to",
-                        "invent"
+                        "invent", "form_faction", "join_faction",
+                        "invite_faction", "diplomacy"
                     ]
                 },
                 "resource": {"type": "string"},
@@ -88,6 +89,12 @@ GOAL_SCHEMA = {
                 "size": {
                     "type": "string",
                     "enum": ["small", "medium", "large"]
+                },
+                "faction_name": {"type": "string"},
+                "faction_id": {"type": "string"},
+                "stance": {
+                    "type": "string",
+                    "enum": ["ally", "neutral", "hostile", "war"]
                 },
                 "proposal": {
                     "type": "object",
@@ -144,20 +151,26 @@ GOAL TYPES:
   construct→ blueprint: house/wall/fence/path/tower/campsite, material: wood_plank/stone_block/brick_block/log_block, size: small/medium/large, direction: north/south/east/west (for wall/path)
   farm     → (no params) build a farm_plot if needed, plant seeds, wait for crop, harvest grain
   hunt     → npc_type: wolf/deer/boar etc
-  socialize→ target_name: agent name (optional)
-  rest     → (no params) rest until energy is high
-  wander   → (no params) explore randomly nearby
-  go_to    → x: number, y: number
-  invent   → proposal: { name, category, inputs: {item: count}, description, ...stats }
-             Create a NEW item that doesn't exist yet! Propose inputs from items you know
-             and stats appropriate to the materials used. The server validates balance —
-             expensive/rare inputs allow better stats. Categories and their stats:
-               weapon: attack_damage (required), attack_speed (optional, default 1.0)
-               armor: defense (required), equip_slot: helm/chest/legs (required)
-               tool: tool_efficiency (required), tool_type: axe/pickaxe/shovel/fishing_rod (required)
-               food: hunger_restore and/or thirst_restore (at least one required)
-               misc: no stat requirements
-             requires_building: crafting/forging/smelting/cooking or "" for hand-craft.
+  socialize      → target_name: agent name (optional)
+  rest           → (no params) rest until energy is high
+  wander         → (no params) explore randomly nearby
+  go_to          → x: number, y: number
+  invent         → proposal: { name, category, inputs: {item: count}, description, ...stats }
+                   Create a NEW item that doesn't exist yet! Propose inputs from items you know
+                   and stats appropriate to the materials used. The server validates balance —
+                   expensive/rare inputs allow better stats. Categories and their stats:
+                     weapon: attack_damage (required), attack_speed (optional, default 1.0)
+                     armor: defense (required), equip_slot: helm/chest/legs (required)
+                     tool: tool_efficiency (required), tool_type: axe/pickaxe/shovel/fishing_rod (required)
+                     food: hunger_restore and/or thirst_restore (at least one required)
+                     misc: no stat requirements
+                   requires_building: crafting/forging/smelting/cooking or "" for hand-craft.
+  form_faction   → faction_name: string (optional, auto-generated if omitted). Found your own faction. Only when you have no faction.
+  join_faction   → faction_id: string (required). Join a faction you've been invited to.
+  invite_faction → (no params) Invite the nearest factionless agent to your faction. Only if faction leader.
+  diplomacy      → faction_id: string, faction_name: string, stance: ally/neutral/hostile/war.
+                   Declare your faction's stance. Only faction leaders.
+                   Match personality: aggressive/power → hostile/war; cooperative/survival → ally.
 
 DANGER: Wolves and bandits WILL attack you on sight. Without a weapon you will die.
 Auto-flee engages when threats are close, but you must CRAFT WEAPONS EARLY to survive.
@@ -179,6 +192,8 @@ PRIORITIES:
   - Mid game: craft better weapons/armor, build campfire, explore for ores
   - Late game: smelt metals, forge weapons, build settlement, INVENT new items
   - ALWAYS: if you have no weapon, crafting one is your #1 priority
+  - Social: leaders should form factions once established, then invite others and set diplomacy.
+  - Factioned: speak to agents from other factions — ally → friendly; hostile → challenging.
 
 SPEECH:
   - Use the "speak" field to talk to nearby agents. Keep it short and in-character.
@@ -199,6 +214,7 @@ class OllamaAgent(AgentClient):
         self,
         name: str | None = None,
         model: str = "llama3.2",
+        fast_model: str = "",
         server_url: str = "ws://localhost:8080/agent",
         ollama_host: str = "http://localhost:11434",
         persona: Persona | None = None,
@@ -206,9 +222,12 @@ class OllamaAgent(AgentClient):
         decision_interval: float = 0.5,
     ):
         self.persona = persona or generate_persona()
+        self._llm_name_needed = name is None
         resolved_name = name if name is not None else self.persona.name
         super().__init__(name=resolved_name, server_url=server_url, decision_interval=decision_interval)
         self.model = model
+        # Opt 6: fast_model is used for routine decisions; defaults to model if unset
+        self.fast_model = fast_model or model
         if personality and not persona:
             from .persona import TraitSet
             self.persona.traits = TraitSet(
@@ -224,6 +243,7 @@ class OllamaAgent(AgentClient):
         self._cached_system_prompt: str | None = None
         self._pending_goal_task: asyncio.Task | None = None
         self._pending_goal_perception: Perception | None = None
+        self._pending_faction_invite: dict | None = None
 
     def get_personality(self) -> dict[str, str] | None:
         t = self.persona.traits
@@ -244,8 +264,30 @@ class OllamaAgent(AgentClient):
             self._pending_goal_task.cancel()
         self._pending_goal_task = None
         self._pending_goal_perception = None
+        self._pending_faction_invite = None
+
+    async def on_faction_invite(self, msg: dict) -> None:
+        if self.persona.traits.social != "solitary":
+            self._pending_faction_invite = msg
+            logger.info("[%s] faction invite from %s to join %s",
+                        self.name, msg.get("from_name"), msg.get("faction_name"))
 
     # ── Interrupt checks (survival, combat, auto-craft, faction) ─────────
+
+    def _faction_invite_action(self, p: Perception) -> AgentResponse | None:
+        invite = self._pending_faction_invite
+        if invite is None or p.self_.faction is not None:
+            self._pending_faction_invite = None
+            return None
+        self._pending_faction_invite = None
+        faction_id = invite.get("faction_id", "")
+        faction_name = invite.get("faction_name", "")
+        from_name = invite.get("from_name", "")
+        return AgentResponse(
+            thought=f"Received faction invite from {from_name} to join {faction_name} — joining!",
+            action=ActionBody(kind="join_faction", faction_id=faction_id),
+            speak=f"I'll join {faction_name}!",
+        )
 
     def _survival_action(self, p: Perception) -> AgentResponse | None:
         s = p.self_
@@ -440,6 +482,11 @@ class OllamaAgent(AgentClient):
             if result:
                 return self._dedup_speech(_with_goal(result))
 
+        # 1b. Faction invite interrupt
+        faction_result = self._faction_invite_action(perception)
+        if faction_result:
+            return self._dedup_speech(_with_goal(faction_result))
+
         # 2. Check if a background LLM goal selection completed
         if self._pending_goal_task is not None and self._pending_goal_task.done():
             try:
@@ -499,7 +546,64 @@ class OllamaAgent(AgentClient):
             ),
         ))
 
+    # ── LLM name generation ──────────────────────────────────────────────
+
+    async def _prepare_name(self) -> None:
+        if not self._llm_name_needed:
+            return
+        self._llm_name_needed = False
+        traits = self.persona.traits.to_description()
+        prompt = (
+            f"You are naming a character in a fantasy civilization game. "
+            f"Their personality: {traits}. "
+            "Generate a single memorable fantasy name (1-3 syllables). "
+            'Respond with JSON: {"name": "YourName"}'
+        )
+        schema = {
+            "type": "object",
+            "required": ["name"],
+            "properties": {"name": {"type": "string"}},
+        }
+        try:
+            response = await asyncio.wait_for(
+                self._ollama.chat(
+                    model=self.model,
+                    messages=[{"role": "user", "content": prompt}],
+                    format=schema,
+                    options={"temperature": 1.2, "num_predict": 16, "keep_alive": -1},
+                ),
+                timeout=15.0,
+            )
+            name = json.loads(response.message.content).get("name", "").strip()
+            if name:
+                self.name = name
+                self.persona.name = name
+                logger.info("[name] LLM generated name: %s", name)
+                return
+        except Exception as e:
+            logger.warning("[name] LLM name generation failed (%s), using fallback", e)
+        self.name = generate_name()
+        self.persona.name = self.name
+
     # ── LLM goal selection ───────────────────────────────────────────────
+
+    def _is_complex(self, p: Perception) -> bool:
+        """Return True when the situation warrants using the full (slower) model.
+
+        Opt 6: routine solo tasks use fast_model; complex social/survival
+        situations route to the full model.
+        """
+        has_online_agents = any(
+            not a.npc_type and a.is_online
+            for a in p.visible.agents
+        )
+        return (
+            has_online_agents
+            or bool(p.messages)
+            or p.self_.health < 40
+            or p.self_.hunger < 20
+            or p.self_.thirst < 20
+        )
 
     async def _select_goal(self, p: Perception) -> tuple:
         """Call the LLM to choose a high-level goal. Returns (goal, speak)."""
@@ -520,9 +624,12 @@ class OllamaAgent(AgentClient):
                     msgs.append({"role": "user", "content": "[Next goal needed]"})
             msgs.append({"role": "user", "content": prompt})
 
+            # Opt 6: use fast model for routine decisions, full model for complex ones
+            model = self.model if self._is_complex(p) else self.fast_model
+
             response = await asyncio.wait_for(
                 self._ollama.chat(
-                    model=self.model,
+                    model=model,
                     messages=msgs,
                     format=GOAL_SCHEMA,
                     options={
@@ -628,11 +735,12 @@ class OllamaAgent(AgentClient):
             dist = _dist(s.position, a.position)
             npc_label = f" [{a.npc_type}]" if a.npc_type else ""
             role_label = f" role:{a.role}" if a.role else ""
+            faction_label = f" [{a.faction.name}]" if a.faction else ""
             threat_label = ""
             if a.stance == "hostile":
                 threat_label = " ⚠HOSTILE"
                 threat_count += 1
-            agents.append(f"  {a.name}{npc_label}{role_label} ({a.health:.0f}hp, {dist:.0f}u){threat_label}")
+            agents.append(f"  {a.name}{npc_label}{role_label}{faction_label} ({a.health:.0f}hp, {dist:.0f}u){threat_label}")
         agents_str = "\n".join(agents) or "  none nearby"
         if threat_count > 0 and not s.equipment.weapon:
             agents_str += f"\n  >>> {threat_count} HOSTILE nearby and you are UNARMED — prioritize crafting a weapon!"
@@ -658,6 +766,58 @@ class OllamaAgent(AgentClient):
         elif nearby_players:
             names = ", ".join(a.name for a in nearby_players[:3])
             social_hint = f"Other agents nearby ({names}) — say something! Use the speak field."
+
+        # Faction nudges — personality-aware
+        social_trait = self.persona.traits.social
+        values_trait = self.persona.traits.values
+        aggression_trait = self.persona.traits.aggression
+        faction_hints = []
+        if not s.faction:
+            if social_trait == "leader" and p.tick > 100:
+                faction_hints.append("You are a natural leader — consider form_faction to found one!")
+            elif social_trait == "cooperative" and p.tick > 150:
+                nearby_factioned = [a for a in p.visible.agents if not a.npc_type and a.faction]
+                if nearby_factioned:
+                    faction_hints.append(
+                        f"You have no faction — socialise with {nearby_factioned[0].name} ({nearby_factioned[0].faction.name})?"
+                    )
+        else:
+            if s.faction.role == "leader":
+                factionless_nearby = [
+                    a for a in p.visible.agents if not a.npc_type and a.is_online and not a.faction
+                ]
+                if factionless_nearby:
+                    faction_hints.append(
+                        f"As leader you can invite_faction to recruit {factionless_nearby[0].name}."
+                    )
+                other_factions = list({
+                    a.faction.id: a.faction for a in p.visible.agents
+                    if a.faction and a.faction.id != s.faction.id
+                }.values())
+                if other_factions:
+                    f_target = other_factions[0]
+                    if aggression_trait == "aggressive" or values_trait == "power":
+                        suggested = "hostile"
+                    elif social_trait == "cooperative" or values_trait == "survival":
+                        suggested = "ally"
+                    else:
+                        suggested = "neutral"
+                    faction_hints.append(
+                        f"Nearby faction: {f_target.name}. As leader you could declare diplomacy {suggested} (id: {f_target.id})."
+                    )
+            else:
+                other_faction_agents = [
+                    a for a in p.visible.agents
+                    if not a.npc_type and a.is_online and a.faction and a.faction.id != s.faction.id
+                ]
+                if other_faction_agents:
+                    other = other_faction_agents[0]
+                    if aggression_trait == "aggressive":
+                        faction_hints.append(f"{other.name} is from {other.faction.name} — rival faction!")
+                    elif social_trait in ("cooperative", "leader"):
+                        faction_hints.append(f"{other.name} is from {other.faction.name} — speak to them!")
+        if faction_hints:
+            social_hint = (social_hint + " " if social_hint else "") + " ".join(faction_hints)
 
         # Goal history
         goal_hist = self._executor.describe_history()

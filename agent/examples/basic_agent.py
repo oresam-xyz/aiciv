@@ -27,7 +27,7 @@ logging.basicConfig(
 )
 
 
-async def run_agents(names: list[str] | None, count: int, model: str, server: str, interval: float):
+async def run_agents(names: list[str] | None, count: int, model: str, fast_model: str, server: str, interval: float):
     tasks = []
     if names:
         for name in names:
@@ -36,6 +36,7 @@ async def run_agents(names: list[str] | None, count: int, model: str, server: st
                 name=name,
                 persona=persona,
                 model=model,
+                fast_model=fast_model,
                 server_url=server,
                 decision_interval=interval,
             )
@@ -46,6 +47,7 @@ async def run_agents(names: list[str] | None, count: int, model: str, server: st
             agent = OllamaAgent(
                 persona=persona,
                 model=model,
+                fast_model=fast_model,
                 server_url=server,
                 decision_interval=interval,
             )
@@ -61,18 +63,21 @@ def main():
     parser.add_argument("--count", type=int, default=4,
                         help="Number of agents to spawn when --names not given (default: 4)")
     parser.add_argument("--model", default="qwen2.5-coder:7b", help="Ollama model name")
+    parser.add_argument("--fast-model", default="", dest="fast_model",
+                        help="Ollama model for routine decisions (default: same as --model)")
     parser.add_argument("--server", default="ws://localhost:8080/agent", help="Server WebSocket URL")
     parser.add_argument("--interval", type=float, default=3.0,
                         help="Seconds between LLM decisions (default: 3.0)")
     args = parser.parse_args()
 
     n = len(args.names) if args.names else args.count
+    fast_label = f" (fast: {args.fast_model})" if args.fast_model else ""
     print(f"Launching {n} agent(s) with generated personas")
-    print(f"Model: {args.model} | Server: {args.server} | Decision interval: {args.interval}s")
+    print(f"Model: {args.model}{fast_label} | Server: {args.server} | Decision interval: {args.interval}s")
     print("Press Ctrl+C to stop\n")
 
     try:
-        asyncio.run(run_agents(args.names, args.count, args.model, args.server, args.interval))
+        asyncio.run(run_agents(args.names, args.count, args.model, args.fast_model, args.server, args.interval))
     except KeyboardInterrupt:
         print("\nAgents stopped.")
 

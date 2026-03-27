@@ -128,7 +128,7 @@ func TestBuildPerception(t *testing.T) {
 	a := w.AddAgent("Observer")
 	a.IsOnline = true
 
-	p := w.BuildPerception(a.ID)
+	p := w.BuildPerception(a.ID, true)
 	if p == nil {
 		t.Fatal("BuildPerception returned nil")
 	}
@@ -301,7 +301,7 @@ func TestMultipleAgentsPerception(t *testing.T) {
 
 	// All agents should get distinct perceptions without panic
 	for _, a := range agents {
-		p := w.BuildPerception(a.ID)
+		p := w.BuildPerception(a.ID, true)
 		if p == nil {
 			t.Fatalf("BuildPerception returned nil for agent %s", a.ID)
 		}

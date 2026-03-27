@@ -5,6 +5,7 @@ import (
 	"log"
 	"math"
 	"math/rand"
+	"sort"
 	"sync"
 	"sync/atomic"
 )
@@ -702,6 +703,11 @@ func (w *World) continuePending(a *Agent) {
 				a.State = StateIdle
 				// Ensure chunks around new position are loaded
 				w.ensureChunksAround(a.Position, 2)
+				w.appendAgentMsg(a.ID, map[string]interface{}{
+					"type":   "action_complete",
+					"action": "move",
+					"tick":   w.Tick,
+				})
 			}
 		}
 		return
@@ -731,6 +737,13 @@ func (w *World) completePending(a *Agent, p *PendingAction) {
 	case "invent":
 		w.completeInvent(a, p)
 	}
+	// Notify agent that the action finished so it can decide its next action
+	// without waiting for the next scheduled perception.
+	w.appendAgentMsg(a.ID, map[string]interface{}{
+		"type":   "action_complete",
+		"action": p.Kind,
+		"tick":   w.Tick,
+	})
 }
 
 // ─── Action processing ────────────────────────────────────────────────────────
@@ -1867,7 +1880,22 @@ func factionInviteMsg(factionName, factionID, fromName string) interface{} {
 // ─── Perception generation ────────────────────────────────────────────────────
 
 // BuildPerception generates the perception packet for an agent
-func (w *World) BuildPerception(agentID string) *Perception {
+// roundVec2 rounds Vec2 coordinates to 1 decimal place to reduce JSON size.
+func roundVec2(v Vec2) Vec2 {
+	return Vec2{X: math.Round(v.X*10) / 10, Y: math.Round(v.Y*10) / 10}
+}
+
+// AgentMemoryVersion returns the current memory version for an agent (0 if not found).
+func (w *World) AgentMemoryVersion(agentID string) int {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if a, ok := w.Agents[agentID]; ok {
+		return a.MemoryVersion
+	}
+	return 0
+}
+
+func (w *World) BuildPerception(agentID string, includeMemory bool) *Perception {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 
@@ -1907,8 +1935,8 @@ func (w *World) BuildPerception(agentID string) *Perception {
 			visAgents = append(visAgents, AgentInfo{
 				ID:       other.ID,
 				Name:     other.Name,
-				Position: other.Position,
-				Health:   other.Health,
+				Position: roundVec2(other.Position),
+				Health:   math.Round(other.Health*10) / 10,
 				Faction:  fRef,
 				Stance:   stance,
 				IsOnline: other.IsOnline,
@@ -1932,8 +1960,8 @@ func (w *World) BuildPerception(agentID string) *Perception {
 					visRes = append(visRes, ResourceInfo{
 						ID:       node.ID,
 						Type:     node.Type.String(),
-						Position: node.Position,
-						Quantity: node.Quantity / node.MaxQty * 100,
+						Position: roundVec2(node.Position),
+						Quantity: math.Round(node.Quantity / node.MaxQty * 100),
 						Depleted: node.Depleted,
 					})
 				}
@@ -1948,10 +1976,10 @@ func (w *World) BuildPerception(agentID string) *Perception {
 			visBuildings = append(visBuildings, BuildingInfo{
 				ID:        b.ID,
 				Type:      b.Name(),
-				Position:  b.Position,
+				Position:  roundVec2(b.Position),
 				OwnerID:   b.OwnerID,
 				FactionID: b.FactionID,
-				HP:        b.HP,
+				HP:        math.Round(b.HP*10) / 10,
 				MaxHP:     b.MaxHP,
 			})
 		}
@@ -1965,12 +1993,12 @@ func (w *World) BuildPerception(agentID string) *Perception {
 				ID:       gi.ID,
 				Item:     gi.Item,
 				Count:    gi.Count,
-				Position: gi.Position,
+				Position: roundVec2(gi.Position),
 			})
 		}
 	}
 
-	// Nearby messages (last 10 ticks, within range)
+	// Nearby messages (last 100 ticks, within range; capped at 5)
 	var msgs []ChatMsgInfo
 	for _, msg := range w.ChatLog {
 		if w.Tick-msg.Tick > 100 {
@@ -1985,6 +2013,9 @@ func (w *World) BuildPerception(agentID string) *Perception {
 			Text:     msg.Text,
 			Tick:     msg.Tick,
 		})
+	}
+	if len(msgs) > 5 {
+		msgs = msgs[len(msgs)-5:]
 	}
 
 	// Self info
@@ -2012,24 +2043,55 @@ func (w *World) BuildPerception(agentID string) *Perception {
 		}
 	}
 
-	// Recent history (last 10)
+	// Recent history (last 5)
 	hist := a.Memory.History
-	if len(hist) > 10 {
-		hist = hist[len(hist)-10:]
+	if len(hist) > 5 {
+		hist = hist[len(hist)-5:]
 	}
 	var histInfo []HistoryEntryInfo
 	for _, h := range hist {
 		histInfo = append(histInfo, HistoryEntryInfo{Tick: h.Tick, Description: h.Description})
 	}
 
-	// Convert LocationMemory to PerceptionLocationMemory (different json field name)
-	locs := make([]PerceptionLocationMemory, len(a.Memory.KnownLocations))
-	for i, l := range a.Memory.KnownLocations {
-		locs[i] = PerceptionLocationMemory{
-			Label:        l.Label,
-			Position:     l.Position,
-			Type:         l.Type,
-			LastSeenTick: l.LastSeen,
+	// Build memory section only when requested (Opt 3: delta perception)
+	var memInfo *AgentMemoryInfo
+	if includeMemory {
+		// Convert LocationMemory to PerceptionLocationMemory; cap to nearest 10
+		allLocs := a.Memory.KnownLocations
+		type locWithDist struct {
+			loc  LocationMemory
+			dist float64
+		}
+		locsWithDist := make([]locWithDist, len(allLocs))
+		for i, l := range allLocs {
+			locsWithDist[i] = locWithDist{l, a.DistanceTo(l.Position)}
+		}
+		sort.Slice(locsWithDist, func(i, j int) bool {
+			return locsWithDist[i].dist < locsWithDist[j].dist
+		})
+		maxLocs := 10
+		if len(locsWithDist) < maxLocs {
+			maxLocs = len(locsWithDist)
+		}
+		locs := make([]PerceptionLocationMemory, maxLocs)
+		for i := 0; i < maxLocs; i++ {
+			l := locsWithDist[i].loc
+			locs[i] = PerceptionLocationMemory{
+				Label:        l.Label,
+				Position:     roundVec2(l.Position),
+				Type:         l.Type,
+				LastSeenTick: l.LastSeen,
+			}
+		}
+		recipes := a.Memory.KnownRecipes
+		if len(recipes) > 20 {
+			recipes = recipes[len(recipes)-20:]
+		}
+		memInfo = &AgentMemoryInfo{
+			KnownLocations: locs,
+			Relationships:  a.Memory.Relationships,
+			RecentHistory:  histInfo,
+			KnownRecipes:   recipes,
 		}
 	}
 
@@ -2040,11 +2102,11 @@ func (w *World) BuildPerception(agentID string) *Perception {
 		Self: SelfInfo{
 			ID:        a.ID,
 			Name:      a.Name,
-			Position:  a.Position,
-			Health:    a.Health,
-			Hunger:    a.Hunger,
-			Thirst:    a.Thirst,
-			Energy:    a.Energy,
+			Position:  roundVec2(a.Position),
+			Health:    math.Round(a.Health*10) / 10,
+			Hunger:    math.Round(a.Hunger*10) / 10,
+			Thirst:    math.Round(a.Thirst*10) / 10,
+			Energy:    math.Round(a.Energy*10) / 10,
 			Inventory: inv,
 			Equipment: a.Equipment,
 			Faction:   fRef,
@@ -2060,12 +2122,7 @@ func (w *World) BuildPerception(agentID string) *Perception {
 		},
 		Messages: msgs,
 		Events:   events,
-		Memory: AgentMemoryInfo{
-			KnownLocations: locs,
-			Relationships:  a.Memory.Relationships,
-			RecentHistory:  histInfo,
-			KnownRecipes:   a.Memory.KnownRecipes,
-		},
+		Memory:   memInfo,
 	}
 }
 
@@ -2136,9 +2193,9 @@ type Perception struct {
 	Self         SelfInfo         `json:"self"`
 	Surroundings SurroundingsInfo `json:"surroundings"`
 	Visible      VisibleArea      `json:"visible"`
-	Messages     []ChatMsgInfo    `json:"messages"`
-	Events       []EventInfo      `json:"events"`
-	Memory       AgentMemoryInfo  `json:"memory"`
+	Messages     []ChatMsgInfo    `json:"messages,omitempty"`
+	Events       []EventInfo      `json:"events,omitempty"`
+	Memory       *AgentMemoryInfo `json:"memory,omitempty"`
 }
 
 type WorldTimeInfo struct {
@@ -2174,10 +2231,10 @@ type SurroundingsInfo struct {
 }
 
 type VisibleArea struct {
-	Agents    []AgentInfo      `json:"agents"`
-	Resources []ResourceInfo   `json:"resources"`
-	Buildings []BuildingInfo   `json:"buildings"`
-	Items     []GroundItemInfo `json:"items"`
+	Agents    []AgentInfo      `json:"agents,omitempty"`
+	Resources []ResourceInfo   `json:"resources,omitempty"`
+	Buildings []BuildingInfo   `json:"buildings,omitempty"`
+	Items     []GroundItemInfo `json:"items,omitempty"`
 }
 
 type AgentInfo struct {
