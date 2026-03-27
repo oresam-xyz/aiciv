@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import random
+import time
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Optional
@@ -176,6 +177,10 @@ class GatherGoal(Goal):
         self.collected = 0
         self._prev_count: Optional[int] = None
         self._no_resource_ticks = 0
+        # Multi-tick gather tracking: don't resend until inventory changes or timeout
+        self._gathering: bool = False
+        self._gather_start_time: float = 0.0  # monotonic time when gather was sent
+        self._GATHER_TIMEOUT_SECS = 5.0  # 5 real seconds max gather wait
 
     def next_action(self, perception: Perception) -> Optional[ActionBody]:
         if self.status != GoalStatus.ACTIVE:
@@ -188,12 +193,19 @@ class GatherGoal(Goal):
             delta = current_count - self._prev_count
             if delta > 0:
                 self.collected += delta
+                self._gathering = False  # Gather completed — allow next gather
         self._prev_count = current_count
 
         # Check completion
         if self.collected >= self.amount:
             self.status = GoalStatus.COMPLETED
             return None
+
+        # While gathering is in progress, wait for inventory to change
+        if self._gathering:
+            if time.monotonic() - self._gather_start_time < self._GATHER_TIMEOUT_SECS:
+                return None  # Don't interrupt in-progress gather
+            self._gathering = False
 
         # Find matching non-depleted resources
         matching = [
@@ -223,6 +235,8 @@ class GatherGoal(Goal):
         d = _dist(perception.self_.position, nearest.position)
 
         if d < 2.5:
+            self._gathering = True
+            self._gather_start_time = time.monotonic()
             return ActionBody(kind="gather", target_id=nearest.id)
         else:
             return ActionBody(kind="move", position=nearest.position)
@@ -672,27 +686,104 @@ class ConstructGoal(Goal):
         return f"construct {self.blueprint} ({self._placed}/{total})"
 
 
+# ── FarmGoal ────────────────────────────────────────────────────────────────
+
+class FarmGoal(Goal):
+    """
+    Full farming loop:
+      1. Build a farm_plot if none visible
+      2. Plant seeds (farm action) if an empty plot is nearby and we have seeds
+      3. Wait nearby while crop grows
+      4. Harvest when progress >= 1.0
+    Completes after one successful harvest.
+    """
+    def __init__(self, tick: int):
+        super().__init__(tick)
+        self._sub_goal: Optional[Goal] = None
+        self._wait_ticks = 0
+        self._MAX_WAIT = 300  # ~30s growing time cap
+
+    def next_action(self, perception: Perception) -> Optional[ActionBody]:
+        if self.status != GoalStatus.ACTIVE:
+            return None
+
+        # Delegate to sub-goal if active
+        if self._sub_goal is not None:
+            if self._sub_goal.status == GoalStatus.ACTIVE:
+                return self._sub_goal.next_action(perception)
+            elif self._sub_goal.status == GoalStatus.FAILED:
+                self.status = GoalStatus.FAILED
+                return None
+            else:
+                self._sub_goal = None
+
+        pos = perception.self_.position
+        farm_plots = [b for b in perception.visible.buildings if b.type == "farm_plot"]
+
+        # 1. Harvest any ready plots
+        ready = [b for b in farm_plots if b.farm_crop and b.farm_progress >= 1.0]
+        if ready:
+            target = min(ready, key=lambda b: _dist(pos, b.position))
+            if _dist(pos, target.position) > 3.5:
+                return ActionBody(kind="move", position=target.position)
+            self.status = GoalStatus.COMPLETED
+            return ActionBody(kind="harvest", target_id=target.id)
+
+        # 2. Plant seeds if there's an empty plot nearby and we have seeds
+        have_seeds = _inv_count(perception, "seeds") > 0
+        empty_plots = [b for b in farm_plots if not b.farm_crop]
+        if have_seeds and empty_plots:
+            nearest_empty = min(empty_plots, key=lambda b: _dist(pos, b.position))
+            if _dist(pos, nearest_empty.position) > 3.5:
+                return ActionBody(kind="move", position=nearest_empty.position)
+            return ActionBody(kind="farm")
+
+        # 3. Wait near a growing plot
+        growing = [b for b in farm_plots if b.farm_crop and b.farm_progress < 1.0]
+        if growing:
+            self._wait_ticks += 1
+            if self._wait_ticks > self._MAX_WAIT:
+                self.status = GoalStatus.FAILED
+                return None
+            target = min(growing, key=lambda b: _dist(pos, b.position))
+            if _dist(pos, target.position) > 4.0:
+                return ActionBody(kind="move", position=target.position)
+            return ActionBody(kind="rest")
+
+        # 4. No plots visible — build one (requires wood_log x4, stone x2)
+        if not farm_plots:
+            self._sub_goal = BuildGoal(perception.tick, "farm_plot")
+            return self._sub_goal.next_action(perception)
+
+        # Have plot but no seeds and nothing growing — can't proceed
+        self.status = GoalStatus.FAILED
+        return None
+
+    def describe(self) -> str:
+        return "farm (plant & harvest crops)"
+
+
 # ── GoalExecutor ────────────────────────────────────────────────────────────
 
 class GoalExecutor:
-    def __init__(self, max_goal_ticks: int = 60):
+    def __init__(self, max_goal_ticks: int = 120):
         self.max_goal_ticks = max_goal_ticks
         self.current_goal: Optional[Goal] = None
         self.goal_history: list[tuple[str, str]] = []
-        self._goal_ticks = 0
+        self._goal_ticks = 0   # ticks where goal produced an action
+        self._idle_ticks = 0   # consecutive ticks where goal produced nothing
 
     def set_goal(self, goal: Goal) -> None:
-        # Archive current goal
         if self.current_goal is not None:
             status_str = self.current_goal.status.value
-            desc = self.current_goal.describe().split(" ")[0]  # first word as type
+            desc = self.current_goal.describe().split(" ")[0]
             self.goal_history.append((desc, status_str))
-            # Limit history to 5
             if len(self.goal_history) > 5:
                 self.goal_history = self.goal_history[-5:]
 
         self.current_goal = goal
         self._goal_ticks = 0
+        self._idle_ticks = 0
 
     def needs_new_goal(self, perception: Perception) -> bool:
         if self.current_goal is None:
@@ -707,15 +798,23 @@ class GoalExecutor:
         if self.current_goal is None:
             return None
 
-        self._goal_ticks += 1
+        action = self.current_goal.next_action(perception)
 
-        # Check timeout
-        if self._goal_ticks > self.max_goal_ticks:
-            self.current_goal.status = GoalStatus.FAILED
+        if action is None:
+            # Goal is waiting (e.g. multi-tick server action in progress).
+            # Only count timeout on active ticks so waits don't burn the budget.
+            # But if the goal produces nothing for too long, it's stuck — fail it.
+            self._idle_ticks += 1
+            if self._idle_ticks > 40:
+                self.current_goal.status = GoalStatus.FAILED
             return None
 
-        action = self.current_goal.next_action(perception)
-        if action is None:
+        # Goal produced an action — reset idle streak, advance active counter.
+        self._idle_ticks = 0
+        self._goal_ticks += 1
+
+        if self._goal_ticks > self.max_goal_ticks:
+            self.current_goal.status = GoalStatus.FAILED
             return None
 
         return AgentResponse(
@@ -726,8 +825,15 @@ class GoalExecutor:
     def handle_action_result(self, result) -> None:
         if self.current_goal is None:
             return
-        if not result.success and "not walkable" in result.message:
-            self.current_goal.status = GoalStatus.FAILED
+        if not result.success:
+            msg = (result.message or "").lower()
+            # Fail on hard errors that won't resolve by retrying
+            fail_keywords = [
+                "not walkable", "requires", "not found",
+                "cannot", "no such", "invalid", "no target",
+            ]
+            if any(kw in msg for kw in fail_keywords):
+                self.current_goal.status = GoalStatus.FAILED
 
     def describe_history(self) -> str:
         if not self.goal_history:
@@ -790,6 +896,9 @@ def parse_goal(goal_dict: dict, tick: int) -> Goal:
         size = goal_dict.get("size", "medium")
         direction = goal_dict.get("direction", "north")
         return ConstructGoal(tick, blueprint, material, size, direction)
+
+    elif goal_type == "farm":
+        return FarmGoal(tick)
 
     else:
         return WanderGoal(tick)

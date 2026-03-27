@@ -142,6 +142,7 @@ GOAL TYPES:
   craft    → recipe: stick/rope/stone_axe/stone_pickaxe/flint_knife/torch/water_flask etc, quantity: number
   build    → building: campfire/shelter/furnace/forge/farm_plot/well etc
   construct→ blueprint: house/wall/fence/path/tower/campsite, material: wood_plank/stone_block/brick_block/log_block, size: small/medium/large, direction: north/south/east/west (for wall/path)
+  farm     → (no params) build a farm_plot if needed, plant seeds, wait for crop, harvest grain
   hunt     → npc_type: wolf/deer/boar etc
   socialize→ target_name: agent name (optional)
   rest     → (no params) rest until energy is high
@@ -221,6 +222,8 @@ class OllamaAgent(AgentClient):
         self._chat_history: list[str] = []
         self._conversation_turns: list[dict[str, str]] = []
         self._cached_system_prompt: str | None = None
+        self._pending_goal_task: asyncio.Task | None = None
+        self._pending_goal_perception: Perception | None = None
 
     def get_personality(self) -> dict[str, str] | None:
         t = self.persona.traits
@@ -237,6 +240,10 @@ class OllamaAgent(AgentClient):
         self._executor = GoalExecutor()
         self._conversation_turns.clear()
         self._cached_system_prompt = None
+        if self._pending_goal_task and not self._pending_goal_task.done():
+            self._pending_goal_task.cancel()
+        self._pending_goal_task = None
+        self._pending_goal_perception = None
 
     # ── Interrupt checks (survival, combat, auto-craft, faction) ─────────
 
@@ -430,22 +437,67 @@ class OllamaAgent(AgentClient):
             if result:
                 return self._dedup_speech(_with_goal(result))
 
-        # 2. Active goal? Execute it.
+        # 2. Check if a background LLM goal selection completed
+        if self._pending_goal_task is not None and self._pending_goal_task.done():
+            try:
+                goal, speak = self._pending_goal_task.result()
+                self._executor.set_goal(goal)
+                logger.info("[%s] background goal ready: %s", self.name, goal.describe())
+            except Exception as e:
+                logger.error("[%s] background goal failed: %s", self.name, e)
+                from .goals import WanderGoal
+                self._executor.set_goal(WanderGoal(perception.tick))
+                speak = ""
+            self._pending_goal_task = None
+
+            # Immediately execute the first action of the new goal
+            action = self._executor.next_action(perception)
+            if action:
+                if speak and not action.speak:
+                    action = action.model_copy(update={"speak": speak})
+                return self._dedup_speech(_with_goal(action))
+
+        # 3. Active goal? Execute it.
         if not self._executor.needs_new_goal(perception):
             action = self._executor.next_action(perception)
             if action:
+                logger.debug("[%s] goal action: %s → %s", self.name,
+                             self._executor.current_goal.describe() if self._executor.current_goal else "?",
+                             action.action.kind if action.action else "none")
                 return self._dedup_speech(_with_goal(action))
+            else:
+                # Goal is active but waiting (e.g. multi-tick server action in
+                # progress). Send an explicit wait so the server doesn't show idle.
+                g = self._executor.current_goal
+                return _with_goal(AgentResponse(
+                    thought=f"WAITING: {g.describe() if g else '...'}",
+                    action=ActionBody(kind="wait"),
+                ))
 
-        # 3. Need new goal → ask LLM
-        goal, speak = await self._select_goal(perception)
-        self._executor.set_goal(goal)
-        action = self._executor.next_action(perception)
-        if action:
-            if speak and not action.speak:
-                action = action.model_copy(update={"speak": speak})
-            return self._dedup_speech(_with_goal(action))
+        # 4. Need new goal → kick off LLM in background, wander while waiting
+        if self._pending_goal_task is None or self._pending_goal_task.done():
+            logger.debug("[%s] requesting new goal from LLM (current: %s, status: %s)",
+                         self.name,
+                         self._executor.current_goal.describe() if self._executor.current_goal else "none",
+                         self._executor.current_goal.status.value if self._executor.current_goal else "n/a")
+            self._pending_goal_task = asyncio.create_task(
+                self._select_goal(perception),
+                name=f"{self.name}-goal-select",
+            )
 
-        return AgentResponse(action=ActionBody(kind="wait"))
+        # Wander while waiting for LLM
+        import random
+        pos = perception.self_.position
+        return _with_goal(AgentResponse(
+            thought="Thinking about next goal...",
+            action=ActionBody(
+                kind="move",
+                position=Vec2(
+                    x=pos.x + random.uniform(-3, 3),
+                    y=pos.y + random.uniform(-3, 3),
+                ),
+            ),
+        ))
 
     # ── LLM goal selection ───────────────────────────────────────────────
 

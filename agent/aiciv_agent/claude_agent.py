@@ -50,6 +50,7 @@ GOAL TYPES (respond with JSON):
   craft    → recipe: stick/rope/stone_axe/stone_pickaxe/flint_knife/torch/water_flask/plank/stone_sword/arrow etc, quantity: number
   build    → building: campfire/shelter/furnace/forge/farm_plot/well/crafting_table/wall/watchtower etc
   construct→ blueprint: house/wall/fence/path/tower/campsite, material: wood_plank/stone_block/brick_block/log_block, size: small/medium/large
+  farm     → (no params) build farm_plot if needed, plant seeds, wait for crop, harvest grain
   hunt     → npc_type: wolf/deer/boar
   socialize→ target_name: agent name (go talk to someone)
   rest     → (no params)
@@ -113,6 +114,7 @@ class ClaudeAgent(AgentClient):
         self._faction_cooldown: int = -300
         self._cached_system_prompt: str | None = None
         self._call_count = 0
+        self._pending_goal_task: asyncio.Task | None = None
 
     def get_personality(self) -> dict[str, str] | None:
         t = self.persona.traits
@@ -129,6 +131,9 @@ class ClaudeAgent(AgentClient):
         self._executor = GoalExecutor()
         self._conversation_turns.clear()
         self._cached_system_prompt = None
+        if self._pending_goal_task and not self._pending_goal_task.done():
+            self._pending_goal_task.cancel()
+        self._pending_goal_task = None
 
     # ── Interrupt checks (reused from OllamaAgent pattern) ────────────
 
@@ -301,29 +306,65 @@ class ClaudeAgent(AgentClient):
     async def decide(self, perception: Perception) -> AgentResponse | None:
         self._accumulate_chat(perception)
 
+        def _with_goal(resp: AgentResponse) -> AgentResponse:
+            g = self._executor.current_goal
+            goal_str = g.describe() if g else ""
+            return resp.model_copy(update={"goal": goal_str})
+
         # 1. Survival interrupts
         for check in (self._survival_action, self._threat_avoidance_action,
                       self._under_attack_action, self._craft_action):
             result = check(perception)
             if result:
-                return self._dedup_speech(result)
+                return self._dedup_speech(_with_goal(result))
 
-        # 2. Active goal? Execute it.
+        # 2. Check if a background LLM goal selection completed
+        if self._pending_goal_task is not None and self._pending_goal_task.done():
+            try:
+                goal, speak = self._pending_goal_task.result()
+                self._executor.set_goal(goal)
+                logger.info("[%s] background goal ready: %s", self.name, goal.describe())
+                if speak:
+                    action = self._executor.next_action(perception)
+                    if action and not action.speak:
+                        action = action.model_copy(update={"speak": speak})
+                    if action:
+                        self._pending_goal_task = None
+                        return self._dedup_speech(_with_goal(action))
+            except Exception as e:
+                logger.error("[%s] background goal failed: %s", self.name, e)
+                from .goals import WanderGoal
+                self._executor.set_goal(WanderGoal(perception.tick))
+            self._pending_goal_task = None
+
+        # 3. Active goal? Execute it.
         if not self._executor.needs_new_goal(perception):
             action = self._executor.next_action(perception)
             if action:
-                return self._dedup_speech(action)
+                return self._dedup_speech(_with_goal(action))
+            else:
+                return None  # Waiting on multi-tick action — don't request new goal
 
-        # 3. Need new goal → ask Claude
-        goal, speak = await self._select_goal(perception)
-        self._executor.set_goal(goal)
-        action = self._executor.next_action(perception)
-        if action:
-            if speak and not action.speak:
-                action = action.model_copy(update={"speak": speak})
-            return self._dedup_speech(action)
+        # 4. Need new goal → kick off LLM in background, wander while waiting
+        if self._pending_goal_task is None or self._pending_goal_task.done():
+            self._pending_goal_task = asyncio.create_task(
+                self._select_goal(perception),
+                name=f"{self.name}-goal-select",
+            )
 
-        return AgentResponse(action=ActionBody(kind="wait"))
+        # Wander while waiting for LLM
+        import random
+        pos = perception.self_.position
+        return _with_goal(AgentResponse(
+            thought="Thinking about next goal...",
+            action=ActionBody(
+                kind="move",
+                position=Vec2(
+                    x=pos.x + random.uniform(-3, 3),
+                    y=pos.y + random.uniform(-3, 3),
+                ),
+            ),
+        ))
 
     # ── Claude goal selection ─────────────────────────────────────────────
 

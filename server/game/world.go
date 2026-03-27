@@ -48,6 +48,10 @@ type World struct {
 	// Spatial index: resource ID → chunk coordinate (O(1) lookup)
 	ResourceIndex map[string]ChunkCoord
 
+	// Spatial agent index for O(N×k) perception lookups
+	spatialGrid map[SpatialCell]map[string]struct{} // cell → agentID set
+	agentCell   map[string]SpatialCell              // agentID → current cell
+
 	// Invention system: runtime-added items and recipes
 	InventedItems   map[string]ItemDef
 	InventedRecipes map[string]Recipe
@@ -84,6 +88,8 @@ func NewWorld(seed int64) *World {
 		Factions:      make(map[string]*Faction),
 		AgentMessages:   make(map[string][]interface{}),
 		ResourceIndex:   make(map[string]ChunkCoord),
+		spatialGrid:     make(map[SpatialCell]map[string]struct{}),
+		agentCell:       make(map[string]SpatialCell),
 		InventedItems:   make(map[string]ItemDef),
 		InventedRecipes: make(map[string]Recipe),
 		ItemValues:      ComputeItemValues(),
@@ -233,6 +239,7 @@ func (w *World) AddAgent(name string) *Agent {
 	spawn := w.findSpawnPoint()
 	agent := NewAgent(id, finalName, spawn)
 	w.Agents[id] = agent
+	w.updateSpatialGrid(id, agent.Position)
 	// Ensure chunks around agent are generated
 	w.ensureChunksAround(spawn, 3)
 	return agent
@@ -273,6 +280,7 @@ func (w *World) AddNPC(npc *Agent) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.Agents[npc.ID] = npc
+	w.updateSpatialGrid(npc.ID, npc.Position)
 	w.ensureChunksAround(npc.Position, 1)
 }
 
@@ -591,6 +599,7 @@ func (w *World) killAgent(a *Agent) {
 		w.addEvent("death", fmt.Sprintf("%s has been killed", a.Name), &a.Position)
 		// Remove NPC from world
 		w.RemovedIDs = append(w.RemovedIDs, a.ID)
+		w.removeSpatialGrid(a.ID)
 		delete(w.Agents, a.ID)
 		return
 	}
@@ -609,6 +618,7 @@ func (w *World) killAgent(a *Agent) {
 		Text string `json:"text"`
 	}{"death", "You have died."})
 	w.RemovedIDs = append(w.RemovedIDs, a.ID)
+	w.removeSpatialGrid(a.ID)
 	delete(w.Agents, a.ID)
 }
 
@@ -686,6 +696,7 @@ func (w *World) continuePending(a *Agent) {
 			_, _, weather := w.WorldTime()
 			wmod := WeatherModifiers(weather)
 			arrived := a.MoveToward(*p.Position, a.MoveSpeed()*wmod.MoveSpeed)
+			w.updateSpatialGrid(a.ID, a.Position)
 			if arrived {
 				a.Pending = nil
 				a.State = StateIdle
@@ -952,9 +963,20 @@ func (w *World) completeGather(a *Agent, p *PendingAction) {
 	count := int(math.Max(1, amount))
 	a.AddItem(item, count)
 	a.GrantXP("gathering", 1.0)
-	// 10% chance to get seeds when gathering berries
-	if node.Type == ResourceBerryBush && w.rng.Float64() < 0.1 {
-		a.AddItem("seeds", 1)
+	// Chance to find seeds when gathering plant-based resources
+	switch node.Type {
+	case ResourceGrass:
+		if w.rng.Float64() < 0.25 {
+			a.AddItem("seeds", 1)
+		}
+	case ResourceBerryBush:
+		if w.rng.Float64() < 0.15 {
+			a.AddItem("seeds", 1)
+		}
+	case ResourceMushroom:
+		if w.rng.Float64() < 0.10 {
+			a.AddItem("seeds", 1)
+		}
 	}
 	a.AddHistoryEntry(w.Tick, fmt.Sprintf("Gathered %d %s", count, item))
 	// Remember location
@@ -1842,10 +1864,11 @@ func (w *World) BuildPerception(agentID string) *Perception {
 	// Build lightweight biome summary instead of sending all ~1256 tiles
 	surroundings := w.buildSurroundings(a.Position)
 
-	// Visible agents
+	// Visible agents — use spatial grid to avoid O(N²) scan
 	var visAgents []AgentInfo
-	for _, other := range w.Agents {
-		if other.ID == agentID {
+	for _, otherID := range w.nearbyAgentIDs(a.Position) {
+		other := w.Agents[otherID]
+		if other == nil || other.ID == agentID {
 			continue
 		}
 		if a.DistanceTo(other.Position) <= vis {

@@ -461,7 +461,10 @@ function updateAgentOverlay() {
     const thirstPct = Math.floor(a.thirst);
     const energyPct = Math.floor(a.energy);
 
-    const roleHtml = a.role ? `<span class="ov-role">${escHtml(a.role)}</span>` : '';
+    const isMechRole = a.role ? !!MECHANICAL_ROLES[a.role.toLowerCase()] : false;
+    const roleHtml = a.role
+      ? `<span class="ov-role${isMechRole ? ' ov-role-mech' : ' ov-role-social'}">${escHtml(a.role)}</span>`
+      : '';
     const offlineHtml = a.is_online ? '' : '<span class="ov-offline">(offline)</span>';
 
     const personalityHtml = a.personality && Object.keys(a.personality).length
@@ -530,6 +533,21 @@ function updateAgentOverlay() {
     }
   }
 }
+
+// ─── Mechanical roles catalog ────────────────────────────────────────────────
+
+const MECHANICAL_ROLES: Record<string, { desc: string; bonus: string }> = {
+  gatherer:  { desc: 'Specialises in harvesting raw resources', bonus: '+25% gather yield' },
+  miner:     { desc: 'Extracts ore and stone efficiently', bonus: '+25% mine yield' },
+  crafter:   { desc: 'Turns raw materials into items faster', bonus: '+20% craft speed' },
+  builder:   { desc: 'Constructs buildings quickly', bonus: '+25% build speed' },
+  hunter:    { desc: 'Tracks and fights animals and hostiles', bonus: '+20% attack damage' },
+  farmer:    { desc: 'Tends crops and maximises harvests', bonus: '+30% harvest yield' },
+  explorer:  { desc: 'Charts new territory with expanded vision', bonus: '+20% vision radius' },
+  smith:     { desc: 'Forges metal items efficiently', bonus: '+25% forge craft speed' },
+  diplomat:  { desc: 'Builds trust and manages relations', bonus: '+10% trust gain' },
+  sentinel:  { desc: 'Defends faction territory', bonus: '+20% effective defense' },
+};
 
 // ─── Overlay detail panel ────────────────────────────────────────────────────
 
@@ -631,6 +649,20 @@ function updateOverlayDetail() {
         `<span class="dp-trait-label">${escHtml(axis)}</span><span class="dp-trait-value">${escHtml(val)}</span>`
       ).join('')}</div>
     </div>` : ''}
+
+    ${a.role ? (() => {
+      const mech = MECHANICAL_ROLES[a.role.toLowerCase()];
+      const isMech = !!mech;
+      return `<div class="dp-section">
+        <div class="dp-section-title">Role</div>
+        <div class="dp-field">
+          <span class="dp-role-badge">${escHtml(a.role)}</span>
+          <span style="font-size:8px;color:${isMech ? '#6a9' : '#97a'};margin-left:6px">${isMech ? 'MECHANICAL' : 'SOCIAL'}</span>
+        </div>
+        ${isMech ? `<div class="dp-field" style="margin-top:3px"><span class="dp-field-label">Bonus: </span><span style="color:#6c8;font-size:9px">${mech.bonus}</span></div>
+        <div class="dp-field"><span class="dp-field-label" style="font-size:9px">${mech.desc}</span></div>` : ''}
+      </div>`;
+    })() : ''}
 
     <div class="dp-section">
       <div class="dp-section-title">Stats</div>

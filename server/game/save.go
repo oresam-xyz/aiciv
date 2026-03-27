@@ -117,6 +117,8 @@ func LoadWorld(path string) (*World, error) {
 		a.Pending = nil
 		w.Agents[id] = a
 	}
+	// Build spatial agent index from restored agents
+	w.initSpatialGrid()
 
 	// Restore buildings
 	for id, b := range data.Buildings {

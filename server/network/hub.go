@@ -4,6 +4,7 @@ import (
 	"aiciv/server/game"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"sync"
 	"time"
@@ -105,7 +106,7 @@ func (h *Hub) Run() {
 					h.flushAgentMessages()
 				}
 			}
-			if h.world.Tick%ViewerDeltaEvery == 0 {
+			if h.paused || h.world.Tick%ViewerDeltaEvery == 0 {
 				h.broadcastViewerDelta()
 				h.world.LastViewerDeltaTick = h.world.Tick
 			}
@@ -289,10 +290,8 @@ func (h *Hub) flushAgentMessages() {
 		}
 	})
 
-	// 2. Send perception every 3 ticks (LLM can't act faster than ~0.5s anyway)
-	if h.world.Tick%3 != 0 {
-		return
-	}
+	// 2. Send perception every 3 ticks, staggered across buckets so the load
+	//    is spread evenly instead of spiking for all agents at once.
 	h.mu.RLock()
 	agentIDs := make([]string, 0, len(h.agents))
 	for id := range h.agents {
@@ -300,7 +299,11 @@ func (h *Hub) flushAgentMessages() {
 	}
 	h.mu.RUnlock()
 
+	bucket := h.world.Tick % 3
 	for _, id := range agentIDs {
+		if agentBucket(id) != bucket {
+			continue // only process this agent's assigned tick
+		}
 		perc := h.world.BuildPerception(id)
 		if perc == nil {
 			continue
@@ -316,6 +319,13 @@ func (h *Hub) flushAgentMessages() {
 			conn.Send(data)
 		}
 	}
+}
+
+// agentBucket returns a stable bucket (0, 1, or 2) for an agent ID using FNV hash.
+func agentBucket(id string) int64 {
+	h := fnv.New32a()
+	h.Write([]byte(id))
+	return int64(h.Sum32() % 3)
 }
 
 func (h *Hub) sendInitialPerception(conn *AgentConn) {

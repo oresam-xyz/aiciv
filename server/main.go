@@ -26,17 +26,36 @@ var upgrader = websocket.Upgrader{
 func main() {
 	addr := flag.String("addr", ":8080", "server address")
 	seed := flag.Int64("seed", time.Now().UnixNano(), "world seed")
-	savePath := flag.String("save", "", "save file path (enables persistence)")
+	savePath := flag.String("save", "", "save file path (enables JSON persistence)")
 	autosave := flag.Int("autosave", 300, "auto-save interval in seconds (0 to disable)")
+	mongoURI := flag.String("mongo", "", "MongoDB URI for persistence (e.g. mongodb://localhost:27017)")
 	agentModel := flag.String("agent-model", "qwen2.5-coder:7b", "Ollama model for auto-launched agents")
 	agentInterval := flag.Float64("agent-interval", 3.0, "decision interval for auto-launched agents (seconds)")
-	noAutoAgents := flag.Bool("no-auto-agents", false, "disable auto-launching agents from save file")
+	agentCount := flag.Int("agent-count", 4, "number of agents to launch on fresh start (no save)")
+	noAutoAgents := flag.Bool("no-auto-agents", false, "disable auto-launching agents")
 	flag.Parse()
 
 	var world *game.World
+	var mongo *game.MongoStore
 
-	// Load from save file if it exists
-	if *savePath != "" {
+	// MongoDB persistence (takes priority over JSON save when both are set)
+	if *mongoURI != "" {
+		ms, err := game.NewMongoStore(*mongoURI)
+		if err != nil {
+			log.Fatalf("Failed to connect to MongoDB: %v", err)
+		}
+		mongo = ms
+		w, err := ms.LoadWorld()
+		if err != nil {
+			log.Printf("No existing MongoDB save (%v), starting fresh world", err)
+		} else {
+			world = w
+			log.Printf("World loaded from MongoDB (tick: %d)", world.Tick)
+		}
+	}
+
+	// Fall back to JSON save file if no MongoDB
+	if world == nil && *savePath != "" {
 		if _, err := os.Stat(*savePath); err == nil {
 			log.Printf("Loading world from %s", *savePath)
 			w, err := game.LoadWorld(*savePath)
@@ -56,28 +75,44 @@ func main() {
 	hub := network.NewHub(world)
 	go hub.Run()
 
-	// Auto-launch Python agents for saved non-NPC agents
+	// Auto-launch Python agents (reconnect saved agents, or spawn new ones)
 	var agentCmd *exec.Cmd
 	if !*noAutoAgents {
 		names := world.SavedAgentNames()
 		if len(names) > 0 {
 			agentCmd = launchAgents(names, *addr, *agentModel, *agentInterval)
+		} else if *agentCount > 0 {
+			agentCmd = launchAgents(nil, *addr, *agentModel, *agentInterval, *agentCount)
 		}
 	}
 
-	// Auto-save goroutine
-	if *savePath != "" && *autosave > 0 {
-		go func() {
-			ticker := time.NewTicker(time.Duration(*autosave) * time.Second)
-			defer ticker.Stop()
-			for range ticker.C {
-				if err := world.Save(*savePath); err != nil {
-					log.Printf("Auto-save failed: %v", err)
-				} else {
-					log.Printf("Auto-saved to %s", *savePath)
+	// Auto-save goroutine (JSON or MongoDB)
+	if *autosave > 0 {
+		if mongo != nil {
+			go func() {
+				ticker := time.NewTicker(time.Duration(*autosave) * time.Second)
+				defer ticker.Stop()
+				for range ticker.C {
+					if err := mongo.SaveWorld(world); err != nil {
+						log.Printf("MongoDB auto-save failed: %v", err)
+					} else {
+						log.Printf("Auto-saved to MongoDB")
+					}
 				}
-			}
-		}()
+			}()
+		} else if *savePath != "" {
+			go func() {
+				ticker := time.NewTicker(time.Duration(*autosave) * time.Second)
+				defer ticker.Stop()
+				for range ticker.C {
+					if err := world.Save(*savePath); err != nil {
+						log.Printf("Auto-save failed: %v", err)
+					} else {
+						log.Printf("Auto-saved to %s", *savePath)
+					}
+				}
+			}()
+		}
 	}
 
 	// Graceful shutdown: save on SIGINT/SIGTERM, kill agent subprocess
@@ -90,7 +125,15 @@ func main() {
 				log.Printf("Stopping agent subprocess (pid %d)...", agentCmd.Process.Pid)
 				agentCmd.Process.Signal(syscall.SIGTERM)
 			}
-			if *savePath != "" {
+			if mongo != nil {
+				log.Printf("Shutting down, saving to MongoDB...")
+				if err := mongo.SaveWorld(world); err != nil {
+					log.Printf("MongoDB save on shutdown failed: %v", err)
+				} else {
+					log.Printf("Saved to MongoDB successfully")
+					mongo.Close()
+				}
+			} else if *savePath != "" {
 				log.Printf("Shutting down, saving to %s...", *savePath)
 				if err := world.Save(*savePath); err != nil {
 					log.Printf("Save on shutdown failed: %v", err)
@@ -145,19 +188,20 @@ func main() {
 
 // launchAgents starts a Python agent subprocess for the given agent names.
 // It waits briefly for the server to be ready before connecting.
-func launchAgents(names []string, addr, model string, interval float64) *exec.Cmd {
-	// Build WebSocket URL from server address
+func launchAgents(names []string, addr, model string, interval float64, count ...int) *exec.Cmd {
 	host := addr
 	if strings.HasPrefix(host, ":") {
 		host = "localhost" + host
 	}
 	wsURL := fmt.Sprintf("ws://%s/agent", host)
 
-	args := []string{
-		"examples/basic_agent.py",
-		"--names",
+	args := []string{"examples/basic_agent.py"}
+	if len(names) > 0 {
+		args = append(args, "--names")
+		args = append(args, names...)
+	} else if len(count) > 0 && count[0] > 0 {
+		args = append(args, "--count", fmt.Sprintf("%d", count[0]))
 	}
-	args = append(args, names...)
 	args = append(args, "--model", model)
 	args = append(args, "--server", wsURL)
 	args = append(args, "--interval", fmt.Sprintf("%.1f", interval))

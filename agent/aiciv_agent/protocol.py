@@ -229,7 +229,8 @@ class ActionBody(BaseModel):
       move, gather, mine, attack, craft, build, eat, drink, rest, wait,
       trade_offer, trade_accept, trade_reject,
       form_faction, invite_faction, join_faction, leave_faction,
-      diplomacy, equip, pickup, drop, invent
+      diplomacy, equip, pickup, drop, invent,
+      farm, harvest, place_block, remove_block, set_role
     """
     kind: str
     target_id: str = ""

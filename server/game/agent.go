@@ -149,8 +149,9 @@ func NewAgent(id, name string, spawnPos Vec2) *Agent {
 		Thirst:   MaxThirst * 0.8,
 		Energy:   MaxEnergy * 0.9,
 		Inventory: map[string]int{
-			"berries":    3,
+			"berries":     3,
 			"water_flask": 1,
+			"seeds":       3,
 		},
 		Equipment:   AgentEquipment{},
 		State:       StateIdle,
@@ -181,12 +182,12 @@ func NewNPC(id, npcType string, pos Vec2) *Agent {
 		a.Name = "Deer"
 		a.Health = 40
 		a.Hunger, a.Thirst, a.Energy = 100, 100, 100
-		a.NPCLootTable = map[string]int{"meat_raw": 2, "leather": 1}
+		a.NPCLootTable = map[string]int{"meat_raw": 2, "leather": 1, "seeds": 2}
 	case "rabbit":
 		a.Name = "Rabbit"
 		a.Health = 15
 		a.Hunger, a.Thirst, a.Energy = 100, 100, 100
-		a.NPCLootTable = map[string]int{"meat_raw": 1}
+		a.NPCLootTable = map[string]int{"meat_raw": 1, "seeds": 1}
 	case "wolf":
 		a.Name = "Wolf"
 		a.Health = 60
@@ -203,7 +204,7 @@ func NewNPC(id, npcType string, pos Vec2) *Agent {
 		a.Name = "Trader"
 		a.Health = 100
 		a.Hunger, a.Thirst, a.Energy = 100, 100, 100
-		a.Inventory = map[string]int{"berries": 10, "stone": 5, "rope": 3}
+		a.Inventory = map[string]int{"berries": 10, "stone": 5, "rope": 3, "seeds": 5}
 		a.NPCLootTable = map[string]int{}
 	default:
 		a.Name = npcType
