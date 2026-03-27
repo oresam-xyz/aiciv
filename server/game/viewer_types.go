@@ -125,9 +125,11 @@ type ViewerItem struct {
 type ViewerFaction struct {
 	ID        string            `json:"id"`
 	Name      string            `json:"name"`
+	LeaderID  string            `json:"leader_id"`
 	Members   []string          `json:"members"`
 	Color     string            `json:"color"`
 	Diplomacy map[string]string `json:"diplomacy"`
+	Founded   int64             `json:"founded"`
 }
 
 type ViewerChatMsg struct {

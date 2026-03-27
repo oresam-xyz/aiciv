@@ -1,6 +1,9 @@
 package game
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+)
 
 // DrainAgentMessages pops all queued messages for each agent and delivers them via the callback.
 func (w *World) DrainAgentMessages(deliver func(agentID string, msgs []interface{})) {
@@ -144,6 +147,7 @@ func toViewerAgents(agents map[string]*Agent) []ViewerAgent {
 		for itemID, count := range a.Inventory {
 			inv = append(inv, ViewerInventoryItem{Item: itemID, Count: count})
 		}
+		sort.Slice(inv, func(i, j int) bool { return inv[i].Item < inv[j].Item })
 
 		// Compact relationships (name + trust only)
 		var rels []ViewerRelationship
@@ -256,9 +260,11 @@ func toViewerFactions(factions map[string]*Faction) []ViewerFaction {
 		result = append(result, ViewerFaction{
 			ID:        f.ID,
 			Name:      f.Name,
+			LeaderID:  f.LeaderID,
 			Members:   members,
 			Color:     f.Color,
 			Diplomacy: diplo,
+			Founded:   f.Founded,
 		})
 	}
 	return result

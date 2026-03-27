@@ -216,11 +216,13 @@
       background: rgba(6, 6, 12, 0.92);
       z-index: 50;
       backdrop-filter: blur(4px);
+      flex-direction: column;
     }
+    #agent-info-overlay.open { display: flex; }
 
     #ov-body {
       display: flex;
-      height: 100%;
+      flex: 1;
       overflow: hidden;
     }
 
@@ -304,6 +306,60 @@
     #ov-detail-panel::-webkit-scrollbar-track { background: transparent; }
     #ov-detail-panel::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 3px; }
     #ov-detail-panel.open { display: block; }
+
+    /* ─── Overlay tab bar ─────────────────────────────────────────────── */
+    #ov-tab-bar {
+      display: flex; align-items: center; gap: 2px;
+      padding: 0 12px;
+      border-bottom: 1px solid rgba(255,255,255,0.07);
+      flex-shrink: 0;
+    }
+    .ov-tab-btn {
+      background: none; border: none; color: #445; font-size: 11px;
+      font-family: inherit; padding: 8px 16px; cursor: pointer;
+      border-bottom: 2px solid transparent; letter-spacing: 0.08em;
+      text-transform: uppercase; margin-bottom: -1px;
+    }
+    .ov-tab-btn:hover { color: #99a; }
+    .ov-tab-active { color: #c8a96e !important; border-bottom-color: #c8a96e !important; }
+
+    /* ─── Factions pane ───────────────────────────────────────────────── */
+    #faction-info-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 10px; padding: 16px 24px;
+      overflow-y: auto; height: 100%;
+    }
+    #faction-info-grid::-webkit-scrollbar { width: 5px; }
+    #faction-info-grid::-webkit-scrollbar-track { background: transparent; }
+    #faction-info-grid::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 3px; }
+
+    .ov-faction-card {
+      background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06);
+      border-radius: 4px; padding: 10px 12px; align-self: start;
+    }
+    .ov-faction-card:hover { background: rgba(255,255,255,0.05); }
+    .ov-faction-header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+    .ov-faction-name { font-size: 13px; font-weight: 600; color: #dde; }
+    .ov-faction-sub { font-size: 9px; color: #556; margin-bottom: 6px; }
+    .ov-faction-section {
+      font-size: 8px; color: #556; text-transform: uppercase;
+      letter-spacing: 0.08em; margin: 7px 0 3px;
+    }
+    .ov-faction-members { display: flex; flex-wrap: wrap; gap: 4px; }
+    .ov-member-chip {
+      background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 3px; padding: 2px 7px; font-size: 9px; color: #99b; cursor: pointer;
+    }
+    .ov-member-chip:hover { color: #aef; border-color: rgba(68,170,255,0.5); }
+    .ov-member-chip.offline { color: #445; }
+    .ov-member-chip.leader { color: #fc8; border-color: rgba(200,140,60,0.4); }
+    .ov-diplo-list { display: flex; flex-wrap: wrap; gap: 4px; }
+    .ov-diplo-chip { border-radius: 3px; padding: 2px 7px; font-size: 9px; }
+    .ov-diplo-ally    { background: rgba(40,120,70,0.2);  color: #4c8; border: 1px solid rgba(60,160,90,0.3); }
+    .ov-diplo-neutral { background: rgba(255,255,255,0.04); color: #667; border: 1px solid rgba(255,255,255,0.08); }
+    .ov-diplo-hostile { background: rgba(140,30,30,0.2);  color: #c55; border: 1px solid rgba(180,50,50,0.3); }
+    .ov-diplo-war     { background: rgba(180,0,0,0.25);   color: #f55; border: 1px solid rgba(220,30,30,0.4); }
 
     .dp-header { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid rgba(255,255,255,0.06); }
     .dp-name { font-size: 16px; color: #e0e0e0; font-weight: bold; margin-bottom: 4px; }
@@ -440,15 +496,21 @@
   </div>
 
   <div id="agent-info-overlay">
+    <div id="ov-tab-bar">
+      <button id="ov-tab-agents" class="ov-tab-btn ov-tab-active">Agents</button>
+      <button id="ov-tab-factions" class="ov-tab-btn">Factions</button>
+      <span class="overlay-hint" style="margin-left:auto;line-height:1;align-self:center">Press TAB to close</span>
+    </div>
     <div id="ov-body">
-      <div id="ov-list-pane">
-        <div class="overlay-header">
-          <span class="overlay-title">Agent Info</span>
-          <span class="overlay-hint">Press TAB to close</span>
+      <div id="ov-agents-pane" style="display:contents">
+        <div id="ov-list-pane">
+          <div id="agent-info-grid"></div>
         </div>
-        <div id="agent-info-grid"></div>
+        <div id="ov-detail-panel"></div>
       </div>
-      <div id="ov-detail-panel"></div>
+      <div id="ov-factions-pane" style="display:none;flex:1;overflow:hidden">
+        <div id="faction-info-grid"></div>
+      </div>
     </div>
   </div>
 

@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import textwrap
 from typing import Any
 
@@ -31,11 +32,16 @@ from .protocol import (
 from .persona import Persona, Role, Mission, generate_name, generate_persona
 from .roles import available_mechanical_roles, MECHANICAL_ROLE_NAMES
 from .goals import (
-    GoalExecutor, GoalStatus, parse_goal,
+    GoalExecutor, GoalStatus, parse_goal, FollowGoal,
     RECIPES, RESOURCE_YIELDS, BUILDING_COSTS,
 )
 
 logger = logging.getLogger("aiciv.ollama")
+
+_INVITATION_KEYWORDS = frozenset([
+    "join", "come", "heading to", "going to", "anyone", "together",
+    "with me", "follow", "come with", "let's go", "shall we",
+])
 
 # ─── JSON schema for goal selection ──────────────────────────────────────────
 # Much simpler than the old per-action schema — no coordinates, no target IDs.
@@ -59,7 +65,7 @@ GOAL_SCHEMA = {
                         "gather", "explore", "craft", "build", "construct",
                         "hunt", "socialize", "rest", "wander", "go_to",
                         "invent", "form_faction", "join_faction",
-                        "invite_faction", "diplomacy"
+                        "invite_faction", "diplomacy", "follow"
                     ]
                 },
                 "resource": {"type": "string"},
@@ -75,6 +81,10 @@ GOAL_SCHEMA = {
                 "building": {"type": "string"},
                 "npc_type": {"type": "string"},
                 "target_name": {"type": "string"},
+                "then_goal": {
+                    "type": "object",
+                    "description": "Optional goal to execute upon arrival (any goal type). E.g. {\"type\": \"gather\", \"resource\": \"flint\", \"amount\": 5} or {\"type\": \"build\", \"building\": \"campfire\"}."
+                },
                 "quantity": {"type": "integer"},
                 "x": {"type": "number"},
                 "y": {"type": "number"},
@@ -152,6 +162,10 @@ GOAL TYPES:
   farm     → (no params) build a farm_plot if needed, plant seeds, wait for crop, harvest grain
   hunt     → npc_type: wolf/deer/boar etc
   socialize      → target_name: agent name (optional)
+  follow         → target_name: agent name (required), then_goal: any goal dict (optional)
+                   Move toward a named agent. Use when invited to join someone.
+                   On arrival, optionally execute any other goal (gather, build, craft, farm, etc.).
+                   Examples: follow Alice then gather flint together; follow Bob then help build a campfire.
   rest           → (no params) rest until energy is high
   wander         → (no params) explore randomly nearby
   go_to          → x: number, y: number
@@ -175,6 +189,18 @@ GOAL TYPES:
 DANGER: Wolves and bandits WILL attack you on sight. Without a weapon you will die.
 Auto-flee engages when threats are close, but you must CRAFT WEAPONS EARLY to survive.
 
+NIGHT (hours 20:00–06:00) IS EXTREMELY DANGEROUS:
+  - Wolf and bandit packs are 2-4× larger at night.
+  - They hunt from TWICE the normal distance and move faster.
+  - Their attacks deal 1.5× damage in darkness.
+  - Your energy drains faster at night — you tire quickly.
+  SURVIVAL RULE: Before hour 19:00, stop what you're doing and prepare for night:
+    1. Find or build a SHELTER (blocks mob pathing and keeps you safe).
+    2. If no shelter exists nearby, at minimum cluster with other agents — there is safety in numbers.
+    3. If caught outside with no weapon, FLEE toward other agents or structures immediately.
+    4. Warn nearby agents: "Night is coming — we need shelter!"
+  Dawn (06:00) is safe again. Resume normal activity then.
+
 TECH PROGRESSION (follow this order):
   1. Gather grass (fiber) and rocks → craft rope → craft stone_axe
   2. Gather trees (wood) → craft sticks
@@ -192,6 +218,7 @@ PRIORITIES:
   - Mid game: craft better weapons/armor, build campfire, explore for ores
   - Late game: smelt metals, forge weapons, build settlement, INVENT new items
   - ALWAYS: if you have no weapon, crafting one is your #1 priority
+  - NIGHT: if hour ≥ 19, prioritise reaching shelter over any other goal
   - Social: leaders should form factions once established, then invite others and set diplomacy.
   - Factioned: speak to agents from other factions — ally → friendly; hostile → challenging.
 
@@ -199,7 +226,7 @@ SPEECH:
   - Use the "speak" field to talk to nearby agents. Keep it short and in-character.
   - Greet agents you haven't met. Comment on what you're doing. Warn others of danger.
   - React to what others say — if someone speaks to you, respond!
-  - Coordinate: ask for help, offer trades, suggest teaming up.
+  - Coordinate: ask for help, offer trades, suggest teaming up. If invited, use the follow goal to actually join them — add a then_goal to do the activity together!
   - You are a social being, not a silent robot. Talk when others are nearby.
 """).strip()
 
@@ -244,6 +271,8 @@ class OllamaAgent(AgentClient):
         self._pending_goal_task: asyncio.Task | None = None
         self._pending_goal_perception: Perception | None = None
         self._pending_faction_invite: dict | None = None
+        self._llm_wander_target: Vec2 | None = None
+        self._invited_agents: set[str] = set()
 
     def get_personality(self) -> dict[str, str] | None:
         t = self.persona.traits
@@ -265,6 +294,8 @@ class OllamaAgent(AgentClient):
         self._pending_goal_task = None
         self._pending_goal_perception = None
         self._pending_faction_invite = None
+        self._llm_wander_target = None
+        self._invited_agents = set()
 
     async def on_faction_invite(self, msg: dict) -> None:
         if self.persona.traits.social != "solitary":
@@ -273,6 +304,47 @@ class OllamaAgent(AgentClient):
                         self.name, msg.get("from_name"), msg.get("faction_name"))
 
     # ── Interrupt checks (survival, combat, auto-craft, faction) ─────────
+
+    def _auto_form_faction_action(self, p: Perception) -> AgentResponse | None:
+        """Leader-trait agents automatically form a faction once they're stable."""
+        s = p.self_
+        if s.faction is not None:
+            return None
+        if self.persona.traits.social != "leader":
+            return None
+        if p.tick < 300:
+            return None
+        # Don't interrupt if in crisis
+        if s.health < 50 or s.hunger < 30 or s.thirst < 30:
+            return None
+        logger.info("[%s] auto-forming faction (leader trait, tick %d)", self.name, p.tick)
+        return AgentResponse(
+            thought="I am a natural leader — it's time to found my own faction.",
+            action=ActionBody(kind="form_faction"),
+            speak="I hereby found a new faction! Who will join me?",
+        )
+
+    def _auto_invite_faction_action(self, p: Perception) -> AgentResponse | None:
+        """Faction leaders automatically invite nearby factionless agents."""
+        s = p.self_
+        if not s.faction or s.faction.role != "leader":
+            return None
+        candidates = [
+            a for a in p.visible.agents
+            if not a.npc_type and a.is_online and a.faction is None
+            and a.id not in self._invited_agents
+            and _dist(s.position, a.position) < 15.0
+        ]
+        if not candidates:
+            return None
+        target = min(candidates, key=lambda a: _dist(s.position, a.position))
+        self._invited_agents.add(target.id)
+        logger.info("[%s] auto-inviting %s to faction", self.name, target.name)
+        return AgentResponse(
+            thought=f"I should invite {target.name} to join my faction.",
+            action=ActionBody(kind="invite_faction", target_id=target.id),
+            speak=f"Join my faction, {target.name}!",
+        )
 
     def _faction_invite_action(self, p: Perception) -> AgentResponse | None:
         invite = self._pending_faction_invite
@@ -482,10 +554,11 @@ class OllamaAgent(AgentClient):
             if result:
                 return self._dedup_speech(_with_goal(result))
 
-        # 1b. Faction invite interrupt
-        faction_result = self._faction_invite_action(perception)
-        if faction_result:
-            return self._dedup_speech(_with_goal(faction_result))
+        # 1b. Faction interrupts (invite + auto-form for leaders)
+        for faction_check in (self._auto_form_faction_action, self._auto_invite_faction_action, self._faction_invite_action):
+            faction_result = faction_check(perception)
+            if faction_result:
+                return self._dedup_speech(_with_goal(faction_result))
 
         # 2. Check if a background LLM goal selection completed
         if self._pending_goal_task is not None and self._pending_goal_task.done():
@@ -532,17 +605,19 @@ class OllamaAgent(AgentClient):
                 name=f"{self.name}-goal-select",
             )
 
-        # Wander while waiting for LLM
+        # Wander while waiting for LLM — pick a target once, keep moving toward it
         import random
         pos = perception.self_.position
+        if self._llm_wander_target is None or _dist(pos, self._llm_wander_target) < 1.5:
+            self._llm_wander_target = Vec2(
+                x=pos.x + random.uniform(-12, 12),
+                y=pos.y + random.uniform(-12, 12),
+            )
         return _with_goal(AgentResponse(
             thought="Thinking about next goal...",
             action=ActionBody(
                 kind="move",
-                position=Vec2(
-                    x=pos.x + random.uniform(-3, 3),
-                    y=pos.y + random.uniform(-3, 3),
-                ),
+                position=self._llm_wander_target,
             ),
         ))
 
@@ -681,6 +756,17 @@ class OllamaAgent(AgentClient):
                 self._conversation_turns.pop(0)
 
             goal = parse_goal(goal_data, p.tick)
+            # Seed FollowGoal with the target's current position so it can
+            # navigate toward them even if they've moved out of vision range
+            # by the time the goal starts executing.
+            if isinstance(goal, FollowGoal):
+                target = next(
+                    (a for a in p.visible.agents
+                     if a.name.lower() == goal.target_name.lower()),
+                    None,
+                )
+                if target:
+                    goal._last_known_pos = target.position
             logger.info("[%s] new goal: %s (thought: %s)", self.name, goal.describe(), thought[:80])
             return goal, speak
 
@@ -735,7 +821,12 @@ class OllamaAgent(AgentClient):
             dist = _dist(s.position, a.position)
             npc_label = f" [{a.npc_type}]" if a.npc_type else ""
             role_label = f" role:{a.role}" if a.role else ""
-            faction_label = f" [{a.faction.name}]" if a.faction else ""
+            if a.faction and s.faction and a.faction.id == s.faction.id:
+                faction_label = " [your faction]"
+            elif a.faction:
+                faction_label = f" [other faction: {a.faction.name}]"
+            else:
+                faction_label = " [no faction]" if not a.npc_type else ""
             threat_label = ""
             if a.stance == "hostile":
                 threat_label = " ⚠HOSTILE"
@@ -761,11 +852,30 @@ class OllamaAgent(AgentClient):
             if not a.npc_type and a.is_online
         ]
         social_hint = ""
+        invitation_hint = ""
+
         if self._chat_history:
-            social_hint = "Someone spoke to you recently — consider responding via the speak field."
+            # Scan recent messages for invitations and surface them prominently
+            for entry in reversed(self._chat_history[-5:]):
+                if any(kw in entry.lower() for kw in _INVITATION_KEYWORDS):
+                    m = re.match(r"\s*\[([^\]]+)\]:", entry)
+                    inviter_name = m.group(1) if m else "someone"
+                    invitation_hint = (
+                        f"INVITATION DETECTED: {inviter_name} may be inviting you to join them. "
+                        f"Consider: follow goal with target_name=\"{inviter_name}\". "
+                        f"If they mentioned an activity, set then_goal to that goal type. "
+                        f"React based on your personality: cooperative → accept and respond warmly; "
+                        f"solitary/independent → politely decline; aggressive → challenge or ignore."
+                    )
+                    break
+            if not invitation_hint:
+                social_hint = "Someone spoke to you recently — consider responding via the speak field."
         elif nearby_players:
             names = ", ".join(a.name for a in nearby_players[:3])
             social_hint = f"Other agents nearby ({names}) — say something! Use the speak field."
+
+        if invitation_hint:
+            social_hint = invitation_hint
 
         # Faction nudges — personality-aware
         social_trait = self.persona.traits.social
@@ -846,6 +956,13 @@ class OllamaAgent(AgentClient):
 
         hour_str = f"{int(p.time.hour):02d}:{int((p.time.hour%1)*60):02d}"
         biome = p.surroundings.current_biome
+        hour = p.time.hour
+        if hour >= 20 or hour < 6:
+            night_warning = "  ⚠ NIGHT — predators are stronger, faster, and numerous. SEEK SHELTER NOW."
+        elif hour >= 19:
+            night_warning = "  ⚠ DUSK — night falls soon. Finish what you're doing and find shelter!"
+        else:
+            night_warning = ""
 
         invented_section = ""
         if invented_str:
@@ -853,7 +970,7 @@ class OllamaAgent(AgentClient):
 
         return textwrap.dedent(f"""
             === STATUS (Tick {p.tick}) ===
-            Time: Day {p.time.day}, {hour_str}  Weather: {p.time.weather}  Biome: {biome}
+            Time: Day {p.time.day}, {hour_str}  Weather: {p.time.weather}  Biome: {biome}{night_warning}
             Health: {s.health:.0f}/100  Hunger: {s.hunger:.0f}/100  Thirst: {s.thirst:.0f}/100  Energy: {s.energy:.0f}/100
             Inventory: {inv}
             Equipped: {equip}

@@ -105,12 +105,17 @@ func (s *MongoStore) SaveWorld(w *World) error {
 		return fmt.Errorf("save meta: %w", err)
 	}
 
-	// agents
+	// agents — upsert alive agents, then prune any that were removed
+	aliveIDs := make([]string, 0, len(w.Agents))
 	for id, a := range w.Agents {
+		aliveIDs = append(aliveIDs, id)
 		doc := agentToBSON(id, a)
 		if err := upsertByID(ctx, s.agents, doc); err != nil {
 			return fmt.Errorf("save agent %s: %w", id, err)
 		}
+	}
+	if _, err := s.agents.DeleteMany(ctx, bson.M{"_id": bson.M{"$nin": aliveIDs}}); err != nil {
+		return fmt.Errorf("prune dead agents: %w", err)
 	}
 
 	// buildings
@@ -172,6 +177,9 @@ func (s *MongoStore) LoadWorld() (*World, error) {
 		}
 		id, _ := doc["_id"].(string)
 		a := agentFromBSON(doc)
+		if a.Health <= 0 {
+			continue // dead agents are gone from the world
+		}
 		if a.TradeOffers == nil {
 			a.TradeOffers = make(map[string]*TradeOffer)
 		}

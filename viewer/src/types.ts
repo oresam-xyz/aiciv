@@ -58,9 +58,11 @@ export interface GroundItemData {
 
 export interface FactionData {
   id: string; name: string;
+  leader_id?: string;
   members: string[];
   color: string;
   diplomacy: Record<string, string>;
+  founded?: number;
 }
 
 export interface ChatMsg {

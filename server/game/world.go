@@ -405,7 +405,7 @@ func (w *World) Tick_() {
 
 	// NPC spawning every 100 ticks
 	if w.Tick%100 == 0 {
-		w.spawnNPCs()
+		w.spawnNPCs(isNight)
 	}
 
 	// NPC despawning: remove NPCs far from all players
@@ -451,7 +451,7 @@ func (w *World) Tick_() {
 	}
 }
 
-func (w *World) spawnNPCs() {
+func (w *World) spawnNPCs(isNight bool) {
 	// Count existing NPCs
 	npcCount := 0
 	playerCount := 0
@@ -465,10 +465,21 @@ func (w *World) spawnNPCs() {
 	if playerCount == 0 {
 		return
 	}
-	// Target: ~2 NPCs per online player, max 20
-	maxNPCs := playerCount * 2
-	if maxNPCs > 20 {
-		maxNPCs = 20
+
+	// At night: larger cap and more hostile spawns
+	npcPerPlayer := 2
+	maxNPCsCap := 20
+	spawnChance := 0.3
+	npcTypes := []string{"deer", "deer", "rabbit", "rabbit", "wolf", "trader"}
+	if isNight {
+		npcPerPlayer = 4
+		maxNPCsCap = 40
+		spawnChance = 0.5
+		npcTypes = []string{"wolf", "wolf", "wolf", "bandit", "bandit", "deer"}
+	}
+	maxNPCs := playerCount * npcPerPlayer
+	if maxNPCs > maxNPCsCap {
+		maxNPCs = maxNPCsCap
 	}
 	if npcCount >= maxNPCs {
 		return
@@ -482,8 +493,7 @@ func (w *World) spawnNPCs() {
 		if npcCount >= maxNPCs {
 			break
 		}
-		// 30% chance to spawn near this player
-		if w.rng.Float64() > 0.3 {
+		if w.rng.Float64() > spawnChance {
 			continue
 		}
 		// Random position 8-15 units away
@@ -496,8 +506,6 @@ func (w *World) spawnNPCs() {
 		if !w.IsWalkable(pos) {
 			continue
 		}
-		// Pick random NPC type
-		npcTypes := []string{"deer", "deer", "rabbit", "rabbit", "wolf", "trader"}
 		npcType := npcTypes[w.rng.Intn(len(npcTypes))]
 		npc := NewNPC(w.nextID(), npcType, pos)
 		w.Agents[npc.ID] = npc
@@ -532,7 +540,7 @@ func (w *World) tickAgent(a *Agent, isNight bool) {
 		if a.AttackCooldown > 0 {
 			a.AttackCooldown--
 		}
-		w.tickNPC(a)
+		w.tickNPC(a, isNight)
 		if a.IsDead() {
 			w.killAgent(a)
 		}

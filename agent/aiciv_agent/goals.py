@@ -177,6 +177,7 @@ class GatherGoal(Goal):
         self.collected = 0
         self._prev_count: Optional[int] = None
         self._no_resource_ticks = 0
+        self._wander_target: Optional[Vec2] = None
         # Multi-tick gather tracking: don't resend until inventory changes or timeout
         self._gathering: bool = False
         self._gather_start_time: float = 0.0  # monotonic time when gather was sent
@@ -218,15 +219,14 @@ class GatherGoal(Goal):
             if self._no_resource_ticks > 15:
                 self.status = GoalStatus.FAILED
                 return None
-            # Wander in random direction
+            # Wander toward a persistent target; pick new one only when arrived
             pos = perception.self_.position
-            return ActionBody(
-                kind="move",
-                position=Vec2(
-                    x=pos.x + random.uniform(-5, 5),
-                    y=pos.y + random.uniform(-5, 5),
-                ),
-            )
+            if self._wander_target is None or _dist(pos, self._wander_target) < 1.5:
+                self._wander_target = Vec2(
+                    x=pos.x + random.uniform(-15, 15),
+                    y=pos.y + random.uniform(-15, 15),
+                )
+            return ActionBody(kind="move", position=self._wander_target)
 
         self._no_resource_ticks = 0
 
@@ -525,6 +525,72 @@ class SocializeGoal(Goal):
         return "socialize with nearby agent"
 
 
+# ── FollowGoal ──────────────────────────────────────────────────────────────
+
+class FollowGoal(Goal):
+    """Move toward a named agent; optionally execute any goal on arrival."""
+
+    def __init__(self, tick: int, target_name: str, then_goal: Optional[dict] = None):
+        super().__init__(tick)
+        self.target_name = target_name
+        self._then_goal_dict: dict = then_goal or {}
+        self._no_target_ticks = 0
+        self._last_known_pos: Optional[Vec2] = None
+        self._sub_goal: Optional[Goal] = None
+
+    def next_action(self, perception: Perception) -> Optional[ActionBody]:
+        if self.status != GoalStatus.ACTIVE:
+            return None
+
+        # Delegate to sub-goal spawned on arrival
+        if self._sub_goal is not None:
+            if self._sub_goal.status == GoalStatus.ACTIVE:
+                return self._sub_goal.next_action(perception)
+            self.status = (
+                GoalStatus.COMPLETED
+                if self._sub_goal.status == GoalStatus.COMPLETED
+                else GoalStatus.FAILED
+            )
+            return None
+
+        pos = perception.self_.position
+        target = next(
+            (a for a in perception.visible.agents
+             if a.name.lower() == self.target_name.lower()),
+            None,
+        )
+
+        if target is None:
+            self._no_target_ticks += 1
+            if self._no_target_ticks > 30:
+                self.status = GoalStatus.FAILED
+                return None
+            if self._last_known_pos is not None:
+                return ActionBody(kind="move", position=self._last_known_pos)
+            return ActionBody(
+                kind="move",
+                position=Vec2(x=pos.x + random.uniform(-15, 15), y=pos.y + random.uniform(-15, 15)),
+            )
+
+        self._no_target_ticks = 0
+        self._last_known_pos = target.position
+
+        if _dist(pos, target.position) < 5.0:
+            if self._then_goal_dict:
+                self._sub_goal = parse_goal(self._then_goal_dict, perception.tick)
+                return self._sub_goal.next_action(perception)
+            self.status = GoalStatus.COMPLETED
+            return None
+
+        return ActionBody(kind="move", position=target.position)
+
+    def describe(self) -> str:
+        base = f"follow {self.target_name}"
+        if self._then_goal_dict:
+            base += f" then {self._then_goal_dict.get('type', '?')}"
+        return base
+
+
 # ── RestGoal ────────────────────────────────────────────────────────────────
 
 class RestGoal(Goal):
@@ -553,6 +619,7 @@ class WanderGoal(Goal):
         super().__init__(tick)
         self.duration = duration
         self._ticks = 0
+        self._target: Optional[Vec2] = None
 
     def next_action(self, perception: Perception) -> Optional[ActionBody]:
         if self.status != GoalStatus.ACTIVE:
@@ -564,16 +631,124 @@ class WanderGoal(Goal):
             return None
 
         pos = perception.self_.position
-        return ActionBody(
-            kind="move",
-            position=Vec2(
-                x=pos.x + random.uniform(-5, 5),
-                y=pos.y + random.uniform(-5, 5),
-            ),
-        )
+        # Pick a new target only when we don't have one or have arrived
+        if self._target is None or _dist(pos, self._target) < 1.5:
+            self._target = Vec2(
+                x=pos.x + random.uniform(-15, 15),
+                y=pos.y + random.uniform(-15, 15),
+            )
+        return ActionBody(kind="move", position=self._target)
 
     def describe(self) -> str:
         return "wander"
+
+
+# ── FormFactionGoal ──────────────────────────────────────────────────────────
+
+class FormFactionGoal(Goal):
+    def __init__(self, tick: int, faction_name: str = ""):
+        super().__init__(tick)
+        self.faction_name = faction_name
+        self._sent = False
+
+    def next_action(self, perception: Perception) -> Optional[ActionBody]:
+        if self.status != GoalStatus.ACTIVE:
+            return None
+        if perception.self_.faction is not None:
+            self.status = GoalStatus.COMPLETED
+            return None
+        if self._sent:
+            self.status = GoalStatus.COMPLETED
+            return None
+        self._sent = True
+        return ActionBody(kind="form_faction", faction_name=self.faction_name)
+
+    def describe(self) -> str:
+        return f"form faction{' ' + self.faction_name if self.faction_name else ''}"
+
+
+# ── JoinFactionGoal ──────────────────────────────────────────────────────────
+
+class JoinFactionGoal(Goal):
+    def __init__(self, tick: int, faction_id: str, faction_name: str = ""):
+        super().__init__(tick)
+        self.faction_id = faction_id
+        self.faction_name = faction_name
+        self._sent = False
+
+    def next_action(self, perception: Perception) -> Optional[ActionBody]:
+        if self.status != GoalStatus.ACTIVE:
+            return None
+        if perception.self_.faction is not None:
+            self.status = GoalStatus.COMPLETED
+            return None
+        if self._sent:
+            self.status = GoalStatus.COMPLETED
+            return None
+        self._sent = True
+        return ActionBody(kind="join_faction", faction_id=self.faction_id)
+
+    def describe(self) -> str:
+        return f"join faction {self.faction_name or self.faction_id}"
+
+
+# ── InviteFactionGoal ────────────────────────────────────────────────────────
+
+class InviteFactionGoal(Goal):
+    def __init__(self, tick: int):
+        super().__init__(tick)
+        self._sent = False
+
+    def next_action(self, perception: Perception) -> Optional[ActionBody]:
+        if self.status != GoalStatus.ACTIVE:
+            return None
+        if self._sent:
+            self.status = GoalStatus.COMPLETED
+            return None
+        f = perception.self_.faction
+        if not f or f.role != "leader":
+            self.status = GoalStatus.FAILED
+            return None
+        candidates = [
+            a for a in perception.visible.agents
+            if not a.npc_type and a.is_online and a.faction is None
+        ]
+        if not candidates:
+            self.status = GoalStatus.FAILED
+            return None
+        target = min(candidates, key=lambda a: _dist(perception.self_.position, a.position))
+        self._sent = True
+        return ActionBody(kind="invite_faction", target_id=target.id)
+
+    def describe(self) -> str:
+        return "invite agent to faction"
+
+
+# ── DiplomacyGoal ────────────────────────────────────────────────────────────
+
+class DiplomacyGoal(Goal):
+    def __init__(self, tick: int, faction_id: str, faction_name: str, stance: str):
+        super().__init__(tick)
+        self.faction_id = faction_id
+        self.faction_name = faction_name
+        self.stance = stance  # ally | neutral | hostile | war
+        self._sent = False
+
+    def next_action(self, perception: Perception) -> Optional[ActionBody]:
+        if self.status != GoalStatus.ACTIVE:
+            return None
+        f = perception.self_.faction
+        if not f or f.role != "leader":
+            self.status = GoalStatus.FAILED
+            return None
+        if self._sent:
+            self.status = GoalStatus.COMPLETED
+            return None
+        self._sent = True
+        return ActionBody(kind="diplomacy", faction_id=self.faction_id, stance=self.stance)
+
+    def describe(self) -> str:
+        return f"declare {self.stance} toward {self.faction_name}"
 
 
 # ── GoToGoal ────────────────────────────────────────────────────────────────
@@ -899,6 +1074,31 @@ def parse_goal(goal_dict: dict, tick: int) -> Goal:
 
     elif goal_type == "farm":
         return FarmGoal(tick)
+
+    elif goal_type == "form_faction":
+        faction_name = goal_dict.get("faction_name", "")
+        return FormFactionGoal(tick, faction_name)
+
+    elif goal_type == "join_faction":
+        faction_id = goal_dict.get("faction_id", "")
+        faction_name = goal_dict.get("faction_name", "")
+        return JoinFactionGoal(tick, faction_id, faction_name)
+
+    elif goal_type == "invite_faction":
+        return InviteFactionGoal(tick)
+
+    elif goal_type == "diplomacy":
+        faction_id = goal_dict.get("faction_id", "")
+        faction_name = goal_dict.get("faction_name", "")
+        stance = goal_dict.get("stance", "neutral")
+        return DiplomacyGoal(tick, faction_id, faction_name, stance)
+
+    elif goal_type == "follow":
+        target_name = goal_dict.get("target_name", "")
+        then_goal = goal_dict.get("then_goal")  # optional nested goal dict
+        if not target_name:
+            return WanderGoal(tick)
+        return FollowGoal(tick, target_name, then_goal)
 
     else:
         return WanderGoal(tick)

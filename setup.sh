@@ -4,6 +4,23 @@ set -e
 
 echo "=== AICiv Setup ==="
 
+# ─── MongoDB (Docker) ─────────────────────────────────────────────────────────
+if ! command -v docker &>/dev/null; then
+  echo "[!] Docker not found. Install from https://docs.docker.com/get-docker/"
+  echo "    MongoDB persistence will not be available."
+else
+  echo "[✓] Docker found: $(docker --version)"
+  if docker ps --filter name=aiciv-mongo --format '{{.Names}}' | grep -q aiciv-mongo; then
+    echo "[✓] MongoDB container already running"
+  elif docker ps -a --filter name=aiciv-mongo --format '{{.Names}}' | grep -q aiciv-mongo; then
+    docker start aiciv-mongo
+    echo "[✓] MongoDB container started"
+  else
+    docker run -d --name aiciv-mongo -p 27017:27017 --restart unless-stopped mongo:7
+    echo "[✓] MongoDB container created and started"
+  fi
+fi
+
 # ─── Go server ────────────────────────────────────────────────────────────────
 if ! command -v go &>/dev/null; then
   echo "[!] Go not found. Install from https://go.dev/dl/ (1.21+)"
@@ -44,9 +61,9 @@ echo ""
 echo "=== Ready! ==="
 echo ""
 echo "To run:"
-echo "  1. Start server:   cd server && go run ."
+echo "  1. Start server:   cd server && go run . --mongo mongodb://localhost:27017"
 echo "  2. Start viewer:   cd viewer && npm run dev   (open http://localhost:5173)"
-echo "  3. Start agents:   cd agent && python examples/basic_agent.py"
+echo "  3. Start agents:   cd agent && python3 examples/basic_agent.py"
 echo ""
 echo "Requires Ollama for agents: https://ollama.com"
-echo "  ollama pull llama3.2"
+echo "  ollama pull qwen2.5-coder:7b"

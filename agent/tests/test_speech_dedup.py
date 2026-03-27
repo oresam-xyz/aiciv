@@ -142,32 +142,40 @@ class TestDedupSpeech:
 # ── Fallback speech dedup integration tests ──────────────────────────────────
 
 class TestFallbackSpeechDedup:
-    def test_faction_action_speech_deduped_on_repeat(self):
-        """_faction_action generates speech — second call within cooldown doesn't fire."""
+    def test_faction_invite_fires_join_with_speech(self):
+        """Pending faction invite triggers join_faction with speech on next decide()."""
         agent = _make_agent()
-        nearby_agent = AgentInfo(
-            id="200", name="Other", position=Vec2(x=5, y=5),
-            health=80, faction=None, stance="neutral", is_online=True,
-        )
-        perc = _make_perception(
-            visible_agents=[nearby_agent],
-            # Well-fed so survival doesn't fire
-            hunger=90, thirst=90,
-        )
+        # Inject a pending faction invite (simulates on_faction_invite callback)
+        agent._pending_faction_invite = {
+            "faction_id": "f1",
+            "faction_name": "Ironhold",
+            "from_name": "Alice",
+        }
+        perc = _make_perception(hunger=90, thirst=90)
 
-        # First call: faction_action fires with speech
+        result = asyncio.get_event_loop().run_until_complete(agent.decide(perc))
+        assert result is not None
+        assert result.action.kind == "join_faction"
+        assert result.action.faction_id == "f1"
+        assert result.speak != ""
+
+    def test_faction_invite_cleared_after_fire(self):
+        """Faction invite is consumed on first decide — does not fire again."""
+        agent = _make_agent()
+        agent._pending_faction_invite = {
+            "faction_id": "f1",
+            "faction_name": "Ironhold",
+            "from_name": "Alice",
+        }
+        perc = _make_perception(hunger=90, thirst=90)
+
         result1 = asyncio.get_event_loop().run_until_complete(agent.decide(perc))
         assert result1 is not None
-        assert result1.action.kind == "form_faction"
-        first_speak = result1.speak
-        assert first_speak != ""
+        assert result1.action.kind == "join_faction"
 
-        # Second call: faction cooldown prevents it from firing again
-        # (agent falls through to LLM or idle instead)
+        # Second call — invite consumed, should NOT fire join_faction again
         result2 = asyncio.get_event_loop().run_until_complete(agent.decide(perc))
-        assert result2 is not None
-        # Should NOT be form_faction again due to cooldown
-        assert result2.action.kind != "form_faction"
+        assert result2 is None or result2.action.kind != "join_faction"
 
 
 # ── Self-message filtering tests ─────────────────────────────────────────────
@@ -246,10 +254,21 @@ class TestSelfMessageFiltering:
 # ── LLM path dedup integration test ─────────────────────────────────────────
 
 class TestLLMPathDedup:
+    def _run_llm_decide(self, agent, perc, mock_response):
+        """Helper: kick off LLM goal selection, await the background task, then
+        call decide() again to pick up the result. Returns the second result."""
+        async def _inner():
+            with patch.object(agent._ollama, "chat", return_value=mock_response):
+                await agent.decide(perc)                  # starts background task
+                if agent._pending_goal_task:
+                    await agent._pending_goal_task        # wait for LLM to finish
+                return await agent.decide(perc)           # pick up LLM result
+
+        return asyncio.get_event_loop().run_until_complete(_inner())
+
     def test_llm_speech_deduped(self):
-        """Speech from LLM responses should also go through _dedup_speech."""
+        """Speech from LLM that duplicates recent speech should be suppressed."""
         agent = _make_agent()
-        # Pre-populate recent speech
         agent._recent_speech = ["Already said this"]
 
         perc = _make_perception(
@@ -261,12 +280,10 @@ class TestLLMPathDedup:
             hunger=90, thirst=90,
         )
 
-        # Mock the Ollama call to return a response with duplicate speech
         mock_response = AsyncMock()
         mock_response.message.content = '{"thought":"test","goal":{"type":"wander"},"speak":"Already said this"}'
 
-        with patch.object(agent._ollama, "chat", return_value=mock_response):
-            result = asyncio.get_event_loop().run_until_complete(agent.decide(perc))
+        result = self._run_llm_decide(agent, perc, mock_response)
 
         assert result is not None
         assert result.speak == ""
@@ -287,8 +304,7 @@ class TestLLMPathDedup:
         mock_response = AsyncMock()
         mock_response.message.content = '{"thought":"test","goal":{"type":"wander"},"speak":"Something new"}'
 
-        with patch.object(agent._ollama, "chat", return_value=mock_response):
-            result = asyncio.get_event_loop().run_until_complete(agent.decide(perc))
+        result = self._run_llm_decide(agent, perc, mock_response)
 
         assert result is not None
         assert result.speak == "Something new"

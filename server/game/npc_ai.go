@@ -3,7 +3,7 @@ package game
 import "math"
 
 // tickNPC runs autonomous NPC behavior. Called from tickAgent when the agent is an NPC.
-func (w *World) tickNPC(a *Agent) {
+func (w *World) tickNPC(a *Agent, isNight bool) {
 	if a.IsDead() {
 		return
 	}
@@ -26,7 +26,7 @@ func (w *World) tickNPC(a *Agent) {
 	case "deer", "rabbit":
 		w.tickPassiveNPC(a)
 	case "wolf", "bandit":
-		w.tickAggressiveNPC(a)
+		w.tickAggressiveNPC(a, isNight)
 	case "trader":
 		w.tickTraderNPC(a)
 	default:
@@ -53,9 +53,23 @@ func (w *World) tickPassiveNPC(a *Agent) {
 }
 
 // tickAggressiveNPC: hunt nearby players, flee when low HP
-func (w *World) tickAggressiveNPC(a *Agent) {
-	// Flee if low health
-	if a.Health < float64(a.maxHP())*0.2 {
+func (w *World) tickAggressiveNPC(a *Agent, isNight bool) {
+	// Night bonuses: wider vision, faster movement, more active hunting
+	aggroRange := 10.0
+	moveSpeed := 2.0
+	wanderChance := 0.05
+	if isNight {
+		aggroRange = 20.0
+		moveSpeed = 3.0
+		wanderChance = 0.15
+	}
+
+	// Flee if low health (braver at night — only flee below 10%)
+	fleeThreshold := 0.2
+	if isNight {
+		fleeThreshold = 0.1
+	}
+	if a.Health < float64(a.maxHP())*fleeThreshold {
 		nearest := w.nearestPlayer(a, 15.0)
 		if nearest != nil {
 			w.npcMoveAway(a, nearest.Position, 3.0)
@@ -64,10 +78,10 @@ func (w *World) tickAggressiveNPC(a *Agent) {
 	}
 
 	// Look for nearby player to attack
-	target := w.nearestPlayer(a, 10.0)
+	target := w.nearestPlayer(a, aggroRange)
 	if target == nil {
-		// Wander
-		if w.rng.Float64() < 0.05 {
+		// Wander more actively at night
+		if w.rng.Float64() < wanderChance {
 			w.npcWander(a, 4.0)
 		}
 		return
@@ -77,11 +91,11 @@ func (w *World) tickAggressiveNPC(a *Agent) {
 	if dist <= InteractRadius*1.5 {
 		// Attack
 		if a.AttackCooldown <= 0 {
-			w.npcAttack(a, target)
+			w.npcAttack(a, target, isNight)
 		}
 	} else {
 		// Move toward target
-		w.npcMoveToward(a, target.Position, 2.0)
+		w.npcMoveToward(a, target.Position, moveSpeed)
 	}
 }
 
@@ -93,8 +107,11 @@ func (w *World) tickTraderNPC(a *Agent) {
 }
 
 // npcAttack performs a direct attack from an NPC to a target (no mutex re-lock needed)
-func (w *World) npcAttack(attacker, target *Agent) {
+func (w *World) npcAttack(attacker, target *Agent, isNight bool) {
 	damage := attacker.EffectiveAttack()
+	if isNight {
+		damage *= 1.5
+	}
 	defense := target.EffectiveDefense()
 	netDamage := math.Max(1, damage-defense*0.4)
 	target.Health -= netDamage
