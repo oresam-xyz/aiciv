@@ -114,6 +114,16 @@ class ClaudeAgent(AgentClient):
         self._cached_system_prompt: str | None = None
         self._call_count = 0
 
+    def get_personality(self) -> dict[str, str] | None:
+        t = self.persona.traits
+        return {
+            "aggression": t.aggression,
+            "social": t.social,
+            "focus": t.focus,
+            "risk": t.risk,
+            "values": t.values,
+        }
+
     def on_connect(self) -> None:
         """Reset goal state on reconnect (new agent after death)."""
         self._executor = GoalExecutor()

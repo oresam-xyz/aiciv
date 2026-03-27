@@ -62,8 +62,9 @@ func (c *AgentConn) Serve() {
 	}
 
 	var reg struct {
-		Type string `json:"type"`
-		Name string `json:"name"`
+		Type        string            `json:"type"`
+		Name        string            `json:"name"`
+		Personality map[string]string `json:"personality,omitempty"`
 	}
 	if err := json.Unmarshal(msgBytes, &reg); err != nil || reg.Type != "register" {
 		log.Printf("[agent_conn] invalid register message")
@@ -71,8 +72,16 @@ func (c *AgentConn) Serve() {
 	}
 	c.name = reg.Name
 
-	// Spawn agent in world
-	agent := c.hub.world.AddAgent(reg.Name)
+	// Try to reconnect to an existing saved agent first, otherwise create new
+	agent := c.hub.world.ReconnectAgent(reg.Name)
+	if agent != nil {
+		log.Printf("[agent_conn] reconnected to saved agent: %s (%s)", agent.ID, agent.Name)
+	} else {
+		agent = c.hub.world.AddAgent(reg.Name)
+	}
+	if len(reg.Personality) > 0 {
+		agent.Personality = reg.Personality
+	}
 	c.agentID = agent.ID
 
 	// Remove read deadline

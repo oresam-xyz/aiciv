@@ -30,6 +30,7 @@ export interface AgentData {
   thought?: string;
   goal?: string;
   role?: string;
+  personality?: Record<string, string>;
   relationships?: { agent_name: string; trust: number }[];
   recent_history?: string[];
 }

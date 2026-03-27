@@ -65,6 +65,10 @@ class AgentClient:
         if not result.success:
             logger.warning("[%s] action failed: %s", self.name, result.message)
 
+    def get_personality(self) -> dict[str, str] | None:
+        """Override to provide personality traits sent during registration."""
+        return None
+
     def on_connect(self) -> None:
         """Called on each (re)connect. Override to reset internal state."""
         pass
@@ -107,7 +111,11 @@ class AgentClient:
             logger.info("[%s] connected to %s", self.name, self.server_url)
 
             # Register
-            await conn.send(json.dumps({"type": "register", "name": self.name}))
+            reg_msg: dict[str, Any] = {"type": "register", "name": self.name}
+            personality = self.get_personality()
+            if personality:
+                reg_msg["personality"] = personality
+            await conn.send(json.dumps(reg_msg))
 
             # Welcome
             raw = await conn.recv()

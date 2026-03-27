@@ -91,7 +91,8 @@ type Agent struct {
 	Thought string `json:"-"` // last LLM thought (transient, for viewer)
 	Goal    string `json:"-"` // current high-level goal (transient, for viewer)
 
-	Role string `json:"role,omitempty"` // current society role (mechanical or social)
+	Role        string            `json:"role,omitempty"`        // current society role (mechanical or social)
+	Personality map[string]string `json:"personality,omitempty"` // trait axis → value (e.g. "aggression":"passive")
 
 	Skills  map[string]int     `json:"skills"`
 	SkillXP map[string]float64 `json:"skill_xp"`

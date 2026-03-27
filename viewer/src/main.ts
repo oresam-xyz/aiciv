@@ -114,9 +114,6 @@ function handleMessage(msg: SnapshotMsg | DeltaMsg) {
       if (selectedAgentId) updateAgentDetail();
       deltasSinceUpdate = 0;
     }
-    if (msg.chat) {
-      for (const c of msg.chat) addChatMessage(c);
-    }
   }
 }
 
@@ -467,6 +464,8 @@ function updateAgentOverlay() {
     const roleHtml = a.role ? `<span class="ov-role">${escHtml(a.role)}</span>` : '';
     const offlineHtml = a.is_online ? '' : '<span class="ov-offline">(offline)</span>';
 
+    const personalityHtml = a.personality && Object.keys(a.personality).length
+      ? `<div class="ov-personality">${Object.values(a.personality).join(' / ')}</div>` : '';
     const goalHtml = a.goal ? `<div class="ov-goal">Goal: ${escHtml(a.goal)}</div>` : '';
     const thoughtHtml = a.thought ? `<div class="ov-thought" title="${escHtml(a.thought)}">Thought: ${escHtml(a.thought)}</div>` : '';
 
@@ -504,6 +503,7 @@ function updateAgentOverlay() {
         ${offlineHtml}
         ${roleHtml}
       </div>
+      ${personalityHtml}
       <div class="ov-bars">
         <div class="ov-bar-group"><div class="ov-bar-label">HP</div><div class="ov-bar-track"><div class="ov-bar-fill" style="width:${hpPct}%;background:${hpPct > 40 ? '#4c4' : '#c22'}"></div></div></div>
         <div class="ov-bar-group"><div class="ov-bar-label">Food</div><div class="ov-bar-track"><div class="ov-bar-fill" style="width:${hungerPct}%;background:#c94"></div></div></div>
@@ -624,6 +624,13 @@ function updateOverlayDetail() {
         <span style="color:#555">(${a.position.x.toFixed(0)}, ${a.position.y.toFixed(0)})</span>
       </div>
     </div>
+
+    ${a.personality && Object.keys(a.personality).length ? `<div class="dp-section">
+      <div class="dp-section-title">Personality</div>
+      <div class="dp-trait-grid">${Object.entries(a.personality).map(([axis, val]) =>
+        `<span class="dp-trait-label">${escHtml(axis)}</span><span class="dp-trait-value">${escHtml(val)}</span>`
+      ).join('')}</div>
+    </div>` : ''}
 
     <div class="dp-section">
       <div class="dp-section-title">Stats</div>

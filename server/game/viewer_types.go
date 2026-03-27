@@ -79,6 +79,7 @@ type ViewerAgent struct {
 	Thought       string               `json:"thought,omitempty"`
 	Goal          string               `json:"goal,omitempty"`
 	Role          string               `json:"role,omitempty"`
+	Personality   map[string]string    `json:"personality,omitempty"`
 	Relationships []ViewerRelationship `json:"relationships,omitempty"`
 	RecentHistory []string             `json:"recent_history,omitempty"`
 }

@@ -182,6 +182,7 @@ func toViewerAgents(agents map[string]*Agent) []ViewerAgent {
 			Thought:       a.Thought,
 			Goal:          a.Goal,
 			Role:          a.Role,
+			Personality:   a.Personality,
 			Relationships: rels,
 			RecentHistory: history,
 		})

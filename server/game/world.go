@@ -238,6 +238,37 @@ func (w *World) AddAgent(name string) *Agent {
 	return agent
 }
 
+// ReconnectAgent finds an existing offline non-NPC agent by name and marks it online.
+// Returns nil if no matching agent is found.
+func (w *World) ReconnectAgent(name string) *Agent {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, a := range w.Agents {
+		if a.Name == name && !a.IsOnline && a.NPCType == "" {
+			a.IsOnline = true
+			a.Pending = nil
+			if a.TradeOffers == nil {
+				a.TradeOffers = make(map[string]*TradeOffer)
+			}
+			return a
+		}
+	}
+	return nil
+}
+
+// SavedAgentNames returns the names of all non-NPC agents in the world.
+func (w *World) SavedAgentNames() []string {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	var names []string
+	for _, a := range w.Agents {
+		if a.NPCType == "" {
+			names = append(names, a.Name)
+		}
+	}
+	return names
+}
+
 func (w *World) AddNPC(npc *Agent) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
