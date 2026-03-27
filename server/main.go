@@ -206,7 +206,7 @@ func launchAgents(names []string, addr, model string, interval float64, count ..
 	args = append(args, "--server", wsURL)
 	args = append(args, "--interval", fmt.Sprintf("%.1f", interval))
 
-	cmd := exec.Command("python", args...)
+	cmd := exec.Command("python3", args...)
 	cmd.Dir = "../agent"
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
