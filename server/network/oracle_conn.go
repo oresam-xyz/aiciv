@@ -49,8 +49,8 @@ func (oc *OracleConn) Serve() {
 		oc.writePump()
 	}()
 	// Read oracle→server messages (commentary + god commands).
-	// 4MB limit: commentary may include base64-encoded WAV audio.
-	oc.conn.SetReadLimit(4 * 1024 * 1024)
+	// 64MB limit: commentary may include base64-encoded WAV audio.
+	oc.conn.SetReadLimit(64 * 1024 * 1024)
 	oc.conn.SetReadDeadline(time.Now().Add(pongWait))
 	oc.conn.SetPongHandler(func(string) error {
 		oc.conn.SetReadDeadline(time.Now().Add(pongWait))
@@ -65,8 +65,10 @@ func (oc *OracleConn) Serve() {
 	}
 	oc.hub.RemoveOracle(oc)
 	oc.mu.Lock()
-	oc.closed = true
-	close(oc.send)
+	if !oc.closed {
+		oc.closed = true
+		close(oc.send)
+	}
 	oc.mu.Unlock()
 	<-done
 }

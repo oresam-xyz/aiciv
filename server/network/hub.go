@@ -445,7 +445,13 @@ func (h *Hub) broadcastViewerDelta() {
 	}
 	h.broadcastToViewers(data)
 	if h.oracle != nil {
-		h.oracle.Send(data)
+		oracleDelta := h.world.BuildOracleDelta()
+		oracleDelta.Paused = h.paused
+		oracleDelta.Speed = h.speedMul
+		oracleData, err := json.Marshal(oracleDelta)
+		if err == nil {
+			h.oracle.Send(oracleData)
+		}
 	}
 }
 
@@ -472,7 +478,7 @@ func (h *Hub) sendViewerSnapshot(vc *ViewerConn) {
 }
 
 func (h *Hub) sendOracleSnapshot(oc *OracleConn) {
-	snap := h.world.BuildViewerSnapshot()
+	snap := h.world.BuildOracleSnapshot()
 	data, err := json.Marshal(snap)
 	if err != nil {
 		return

@@ -74,7 +74,7 @@ class OracleClient:
             self.server_url,
             ping_interval=20,
             ping_timeout=30,
-            max_size=4 * 2**20,  # 4 MB — snapshot + audio base64 can be large
+            max_size=64 * 2**20,  # 64 MB — large worlds with many agents
         ) as conn:
             self._conn = conn
             logger.info("[oracle] connected to %s", self.server_url)

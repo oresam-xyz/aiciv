@@ -49,6 +49,23 @@ func (w *World) BuildViewerSnapshot() *ViewerSnapshot {
 	}
 }
 
+// BuildOracleSnapshot builds a lightweight snapshot for the Oracle narrator.
+// Omits chunk/tile/resource/building data since the oracle only needs agent and faction state.
+func (w *World) BuildOracleSnapshot() *ViewerSnapshot {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	hour, day, weather := w.WorldTime()
+	return &ViewerSnapshot{
+		Type:    "snapshot",
+		Tick:    w.Tick,
+		Time:    ViewerTimeInfo{Hour: hour, Day: day, Weather: weather},
+		Agents:  toViewerAgents(w.Agents),
+		Factions: toViewerFactions(w.Factions),
+		ChatLog: toViewerChatMsgs(w.ChatLog),
+	}
+}
+
 // BuildViewerDelta builds a diff since the last tick for connected viewers.
 func (w *World) BuildViewerDelta() *ViewerDelta {
 	w.mu.RLock()
@@ -108,6 +125,46 @@ func (w *World) BuildViewerDelta() *ViewerDelta {
 		Chat:           recentChat,
 		FactionUpdates: toViewerFactions(w.Factions),
 		BlockUpdates:   blockUpdates,
+	}
+	if len(w.RemovedIDs) > 0 {
+		delta.RemovedIDs = w.RemovedIDs
+	}
+	return delta
+}
+
+// BuildOracleDelta builds a lightweight delta for the Oracle narrator.
+// Omits NewChunks and BlockUpdates since the oracle only needs agent/faction/event data.
+func (w *World) BuildOracleDelta() *ViewerDelta {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	hour, day, weather := w.WorldTime()
+
+	events := make([]ViewerEvent, 0, len(w.TickEvents))
+	for _, e := range w.TickEvents {
+		events = append(events, ViewerEvent{
+			Type:        e.Type,
+			Description: e.Description,
+			Tick:        e.Tick,
+			Position:    e.Position,
+		})
+	}
+
+	var recentChat []ViewerChatMsg
+	for _, m := range w.ChatLog {
+		if m.Tick > w.LastViewerDeltaTick {
+			recentChat = append(recentChat, toViewerChatMsg(m))
+		}
+	}
+
+	delta := &ViewerDelta{
+		Type:           "delta",
+		Tick:           w.Tick,
+		Time:           ViewerTimeInfo{Hour: hour, Day: day, Weather: weather},
+		AgentUpdates:   toViewerAgents(w.Agents),
+		Events:         events,
+		Chat:           recentChat,
+		FactionUpdates: toViewerFactions(w.Factions),
 	}
 	if len(w.RemovedIDs) > 0 {
 		delta.RemovedIDs = w.RemovedIDs
